@@ -350,9 +350,6 @@ def main() -> None:
         return
 
     swaps = json.loads(SWAPS_JSON.read_text(encoding="utf-8"))
-    if not swaps:
-        print("No swaps to visualise.")
-        return
 
     filter_room: int | None = None
     if len(sys.argv) > 1:
@@ -361,7 +358,15 @@ def main() -> None:
         except ValueError:
             pass
 
-    room_nums = sorted({s["room"] for s in swaps})
+    # Render every known room, not just ones with pending swaps — otherwise a
+    # room that's gone from "has swaps" to "already optimal" keeps its old
+    # swaps_room<N>.png around with stale (and possibly now-invalid) swaps.
+    swap_room_nums   = {s["room"] for s in swaps}
+    placed_room_nums = {
+        int(p.stem.removeprefix("placed_room"))
+        for p in PLACED_DIR.glob("placed_room*.json")
+    }
+    room_nums = sorted(swap_room_nums | placed_room_nums)
     OUTPUT_DIR.mkdir(exist_ok=True)
 
     for room_num in room_nums:

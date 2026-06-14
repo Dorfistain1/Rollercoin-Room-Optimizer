@@ -11,18 +11,25 @@ How total power is calculated:
   total_power = raw_power * (1 + total_bonus / 100)
 
 Rack model:
-  Each rack is a sequence of pair-slots.  A pair-slot is either:
-    • one 2-cell miner,  OR
-    • two consecutive 1-cell miners (paired by position order in the rack)
-  Pair-slots are independent: a 2-cell can only swap with another 2-cell occupant
-  or with a pair of 1-cell occupants, and vice-versa.
+  Each rack is a sequence of pair-slots ("shelves"). Racks are always fully
+  packed (total cells always even). A pair-slot is either:
+    • one 2-cell miner, OR
+    • a pair of 1-cell miners
+  1-cell miners are paired GLOBALLY within a rack, two at a time, in
+  list-encounter order (1st-with-2nd, 3rd-with-4th, ...) — regardless of
+  whether 2-cell miners sit between them in the rack's original list.
+  Pair-slots are independent: a 2-cell can only swap with another 2-cell
+  occupant or with a pair of 1-cell occupants, and vice-versa.
 
-  Cross-rack 1-cell balancing:
-    If replacing a 2-cell with a 1-cell leaves an odd empty cell in a rack, the
-    optimizer checks whether another rack also has an odd empty cell.  If so, it
-    "donates" a 1-cell miner from that rack to fill the gap, freeing a 2-cell
-    slot — which can then be filled by a 2-cell inventory candidate.  This is
-    handled as a combined swap evaluated atomically.
+  Cross-slot 1-cell-pair consolidation (Type F):
+    Sometimes the single best 1-cell inventory candidate for a 2-cell slot
+    would, on its own, beat any Type A/B swap for that slot — but pairing it
+    with a mediocre filler (Type B) drags the net gain down. If this happens
+    independently on two different 2-cell slots, the optimizer can instead
+    remove both 2-cell occupants, place the two standout 1-cell candidates
+    together as a complete pair on one freed slot, and fill the other freed
+    slot with a fresh 2-cell inventory candidate. Evaluated atomically as one
+    swap (two apply_swap calls).
 
 Swap chain collapsing:
   The algorithm works on an in-memory copy of the room state, so chains like
@@ -33,7 +40,9 @@ Swap chain collapsing:
 import json
 import re
 import sys
+from collections import Counter
 from copy import deepcopy
+from itertools import combinations
 from pathlib import Path
 
 # Ensure UTF-8 output on Windows
@@ -272,9 +281,16 @@ def build_state(rooms: list[dict], miners_db: dict[str, dict],
                 locked_set: set[tuple[int, int, int]] | None = None) -> list[Miner]:
     """
     Build a flat list of Miner objects from all placed rooms.
-    Rack miners are grouped into pair-slots:
+
+    Rack miners are grouped into pair-slots (shelves):
       - a 2-cell miner gets its own slot (position 0)
-      - consecutive 1-cell miners share a slot (positions 0 and 1)
+      - 1-cell miners are paired GLOBALLY within the rack, two at a time, in
+        list-encounter order: the 1st and 2nd 1-cell miners share a slot, the
+        3rd and 4th share a slot, etc. — regardless of whether 2-cell miners
+        sit between them in the rack list. Racks are always fully packed
+        (total_cells always even), so every 1-cell miner has exactly one
+        partner sharing its shelf.
+
     locked_set: set of (room_idx, rack_idx, miner_rank) that are locked.
     """
     if locked_set is None:
@@ -282,29 +298,52 @@ def build_state(rooms: list[dict], miners_db: dict[str, dict],
     placed: list[Miner] = []
     for room_idx, room in enumerate(rooms):
         for rack_idx, rack in enumerate(room["racks"]):
-            slot_idx = 0
-            pos_in_slot = 0
+            cells_list: list[int] = []
+            for miner_data in rack:
+                name = miner_data["name"]
+                cells_list.append(miner_data.get("slot_size") or miner_cells(name, miners_db))
+
+            one_cell_ranks = [r for r, c in enumerate(cells_list) if c == 1]
+
+            # 2nd-of-pair miner_rank -> 1st-of-pair miner_rank
+            pair_partner: dict[int, int] = {}
+            for i in range(1, len(one_cell_ranks), 2):
+                pair_partner[one_cell_ranks[i]] = one_cell_ranks[i - 1]
+
+            slot_idx_counter = 0
+            rank_to_slot: dict[int, int] = {}
+
             for miner_rank, miner_data in enumerate(rack):
                 name = miner_data["name"]
                 rarity = miner_data.get("rarity")
-                cells = miner_data.get("slot_size") or miner_cells(name, miners_db)
+                cells = cells_list[miner_rank]
                 p, b = miner_stats(name, None, None, rarity, miners_db)
                 if p == 0.0:
                     print(f"  [!] '{name}' ({rarity}) has 0 power in DB — skipping as swap target")
                 is_locked = p == 0.0 or (room_idx, rack_idx, miner_rank) in locked_set
+
+                if cells == 2:
+                    slot_idx = slot_idx_counter
+                    slot_idx_counter += 1
+                    pos_in_slot = 0
+                else:  # 1-cell
+                    if miner_rank in pair_partner:
+                        # 2nd of pair — partner's slot already assigned
+                        # (partner's miner_rank is always smaller).
+                        slot_idx = rank_to_slot[pair_partner[miner_rank]]
+                        pos_in_slot = 1
+                    else:
+                        # 1st of pair, or unpaired trailing (lone) 1-cell.
+                        slot_idx = slot_idx_counter
+                        slot_idx_counter += 1
+                        pos_in_slot = 0
+
+                rank_to_slot[miner_rank] = slot_idx
+
                 m = Miner(name, p, b, cells, rarity,
                           room_idx, rack_idx, slot_idx, pos_in_slot,
                           miner_rank=miner_rank, locked=is_locked)
                 placed.append(m)
-                if cells == 2:
-                    slot_idx += 1
-                    pos_in_slot = 0
-                else:  # 1-cell
-                    if pos_in_slot == 0:
-                        pos_in_slot = 1   # next 1-cell shares this slot
-                    else:
-                        slot_idx += 1     # pair complete, next slot
-                        pos_in_slot = 0
     return placed
 
 
@@ -474,20 +513,34 @@ def find_best_swap(placed: list[Miner],
                    power_cap_adj: float | None = None,
                    current_adj: float = 0.0,
                    set_bonus_pct: float = 0.0,
-                   ) -> tuple[float, list[Miner], list[dict]] | None:
+                   ) -> tuple[float, list[Miner], list[dict], dict | None] | None:
     """
     Find the single best swap that improves effective power.
 
-    Returns (delta, miners_to_remove, inv_candidates_to_add) or None.
+    Returns (delta, miners_to_remove, inv_candidates_to_add, extra) or None.
+    `extra` is None for ordinary swaps (Types A-E), or {"type": "F"} for
+    Type F. For Type F, `miners_to_remove` is a 2-element list [M1, M2]
+    (both 2-cell miners on different slots) and `inv_candidates_to_add` is a
+    3-element list [C1, C2, Z]: C1+C2 (1-cell) go to M1's freed slot as a
+    complete pair, and Z (2-cell) goes to M2's freed slot. Callers dispatch
+    with two sequential apply_swap() calls — see main() /
+    _run_optimizer_virtual().
 
     Swap types considered:
       A. 2-cell placed  →  1× 2-cell inventory
       B. 2-cell placed  →  2× 1-cell inventory (pair fills the slot)
       C. 1-cell pair placed  →  1× 2-cell inventory
       D. 1-cell pair placed  →  2× 1-cell inventory
-      E. single 1-cell placed  →  1× 1-cell inventory  (leaves a free cell;
-           paired with another rack's free-cell if available, else fill with
-           best 1-cell from inventory)
+      E. one member of an existing 1-cell pair-slot  →  1× 1-cell inventory
+           (the slot remains a full pair; no free cell is ever left)
+      F. Cross-slot 1-cell-pair consolidation: if two different unlocked
+           2-cell slots S1 (holding M1) and S2 (holding M2) each have a
+           standout "lone 1-cell" inventory candidate that would individually
+           beat any Type A/B swap for that slot, remove M1 and M2, place the
+           two candidates together as a complete 1-cell pair on one freed
+           slot, and fill the other freed slot with a fresh 2-cell candidate.
+           Avoids being forced into a (great 1-cell + mediocre filler)
+           Type-B pair on either slot.
 
     power_cap_adj: if set, only consider swaps where the resulting adjusted
                    effective power does not exceed this value.
@@ -497,6 +550,7 @@ def find_best_swap(placed: list[Miner],
     best_delta = 0.0
     best_remove: list[Miner] = []
     best_add: list[dict] = []   # list of inv_pool entries to take
+    best_extra: dict | None = None
 
     # Index placed miners by (room, rack, slot) for easy slot-mate lookups
     slot_map: dict[tuple, list[Miner]] = {}
@@ -516,6 +570,9 @@ def find_best_swap(placed: list[Miner],
 
     # Iterate over every placed miner as a potential swap target
     evaluated: set[tuple] = set()  # avoid re-evaluating same slot twice
+
+    # Type F candidate collection: (slot_key, placed_miner, c_best, single1_delta)
+    f_candidates: list[tuple[tuple, "Miner", dict, float]] = []
 
     for m in placed:
         slot_key = (m.room_idx, m.rack_idx, m.slot_idx)
@@ -586,6 +643,25 @@ def find_best_swap(placed: list[Miner],
                     # Since lists are sorted by power desc, if c1+c2 doesn't
                     # improve we can skip c2 candidates with even lower power.
                     # (Approximate prune — safe to leave out for correctness.)
+
+            # Type F candidate scan: would a top 1-cell inventory candidate,
+            # placed ALONE on this slot, beat any Type A/B swap considered
+            # above? This state is never actually applied — it's a ranking
+            # heuristic to find promising (slot, candidate) pairs for the
+            # post-loop combo search. Check top-2 (not just top-1) so the
+            # combo search has variety when the best candidate has count==1.
+            for c_best in inv_by_cells[1][:2]:
+                single1_delta = _delta_power(
+                    placed,
+                    [placed_miner],
+                    [c_best["name"]],
+                    [c_best["power_th"]],
+                    [c_best["bonus_pct"]],
+                    [c_best["rarity"]],
+                    set_groups=set_groups,
+                )
+                if single1_delta > 0:
+                    f_candidates.append((slot_key, placed_miner, c_best, single1_delta))
 
         else:
             # ── Slot holds two 1-cell miners (or a lone 1-cell) ──────────
@@ -673,10 +749,56 @@ def find_best_swap(placed: list[Miner],
                         best_remove = [target]
                         best_add = [cand]
 
+    # ── Type F: cross-slot 1-cell-pair consolidation ─────────────────────
+    # If two DIFFERENT unlocked 2-cell slots each have a standout "lone
+    # 1-cell" inventory candidate (collected above), pairing those two
+    # candidates together on one freed slot — while filling the other freed
+    # slot with a fresh 2-cell candidate — can beat forcing each slot into
+    # its own (great-1cell + mediocre-filler) Type-B swap.
+    if len(f_candidates) >= 2:
+        f_candidates.sort(key=lambda t: t[3], reverse=True)
+        shortlist = f_candidates[:4]
+
+        for (slot_key1, m1, c1, _), (slot_key2, m2, c2, _) in combinations(shortlist, 2):
+            if slot_key1 == slot_key2:
+                continue  # must be different slots
+
+            if c1 is c2 and c1["count"] < 2:
+                continue  # same inventory entry, not enough copies for a pair
+
+            for M_pair, M_filler, ca, cb in (
+                (m1, m2, c1, c2),
+                (m2, m1, c2, c1),
+            ):
+                for z in inv_by_cells[2][:2]:
+                    if (z["name"].lower() == M_filler.name.lower() and
+                            z["rarity"] == (M_filler.rarity or "common")):
+                        continue  # no benefit — same (name, rarity) as removed
+
+                    delta = _delta_power(
+                        placed,
+                        [M_pair, M_filler],
+                        [ca["name"], cb["name"], z["name"]],
+                        [ca["power_th"], cb["power_th"], z["power_th"]],
+                        [ca["bonus_pct"], cb["bonus_pct"], z["bonus_pct"]],
+                        [ca["rarity"], cb["rarity"], z["rarity"]],
+                        set_groups=set_groups,
+                    )
+                    if power_cap_adj is not None:
+                        _draw = (ca["power_th"] + cb["power_th"] + z["power_th"]
+                                 - M_pair.power_th - M_filler.power_th)
+                        if current_adj + delta + _draw * set_bonus_pct / 100.0 > power_cap_adj:
+                            continue
+                    if delta > best_delta:
+                        best_delta = delta
+                        best_remove = [M_pair, M_filler]
+                        best_add = [ca, cb, z]
+                        best_extra = {"type": "F"}
+
     if best_delta <= 0.0:
         return None
 
-    return best_delta, best_remove, best_add
+    return best_delta, best_remove, best_add, best_extra
 
 
 def apply_swap(placed: list[Miner],
@@ -734,14 +856,42 @@ def apply_swap(placed: list[Miner],
 # Swap chain collapsing
 # ---------------------------------------------------------------------------
 
+def _diff_slot_entries(orig_ms: list["Miner"], add_ms: list["Miner"]) -> tuple[list["Miner"], list["Miner"]]:
+    """
+    Drop (name, rarity) pairs common to both orig_ms and add_ms — e.g. the
+    untouched member of a 1-cell pair-slot whose partner was swapped — so the
+    returned lists only reflect what actually changed in this slot.
+    """
+    key = lambda m: (m.name.lower(), m.rarity or "common")
+    common = Counter(key(m) for m in orig_ms) & Counter(key(m) for m in add_ms)
+
+    remaining = Counter(common)
+    orig_changed = []
+    for m in orig_ms:
+        if remaining[key(m)] > 0:
+            remaining[key(m)] -= 1
+            continue
+        orig_changed.append(m)
+
+    remaining = Counter(common)
+    add_changed = []
+    for m in add_ms:
+        if remaining[key(m)] > 0:
+            remaining[key(m)] -= 1
+            continue
+        add_changed.append(m)
+
+    return orig_changed, add_changed
+
+
 def compute_swaps(
     original: list[Miner],
     final: list[Miner],
     set_groups: list[dict] | None = None,
+    applied_steps: list[tuple[tuple[int, int, int], float]] | None = None,
 ) -> list[dict]:
     """
-    Diff original vs final, applying changes sequentially to compute a marginal
-    effective-power delta for each physical swap.
+    Diff original vs final and produce one entry per changed physical pair-slot.
 
     Each returned dict contains:
       room, rack, slot      — 1-based location (slot = pair-slot index)
@@ -749,6 +899,20 @@ def compute_swaps(
       remove                — names of miners to take out
       add                   — names of miners to put in
       delta_eff             — effective-power gain for this swap (Th/s)
+
+    applied_steps: ordered (slot_key, delta) pairs as actually applied by the
+    optimizer loop, where slot_key = (room_idx, rack_idx, slot_idx) and delta
+    is the marginal effective-power gain find_best_swap reported at the time
+    that step was taken. When provided, delta_eff for each changed slot is the
+    sum of the deltas actually applied there — the real per-slot contribution
+    to the total gain, independent of slot iteration order. (Re-deriving
+    delta_eff by replaying slot changes in sorted order can misattribute
+    bonus-dedup effects — e.g. whichever slot is processed first "claims" a
+    shared bonus_pct — leaving other slots showing artificial losses even
+    though the overall plan is a net gain.)
+
+    If applied_steps is None, falls back to replaying changes in sorted-slot
+    order and measuring total_power() before/after each (legacy behaviour).
     """
     orig_by_slot: dict[tuple, list[Miner]] = {}
     for m in original:
@@ -768,9 +932,32 @@ def compute_swaps(
            sorted(m.name for m in final_by_slot.get(k, []))
     )
 
-    # Apply each physical swap sequentially, measuring marginal delta each time
-    current = list(original)
     swaps: list[dict] = []
+
+    if applied_steps is not None:
+        slot_deltas: dict[tuple, float] = {}
+        for slot_key, delta in applied_steps:
+            slot_deltas[slot_key] = slot_deltas.get(slot_key, 0.0) + delta
+
+        for slot_key in changed_keys:
+            room_i, rack_i, slot_i = slot_key
+            orig_ms = orig_by_slot.get(slot_key, [])
+            add_ms  = final_by_slot.get(slot_key, [])
+            disp_orig, disp_add = _diff_slot_entries(orig_ms, add_ms)
+            swaps.append({
+                "room":           room_i + 1,
+                "rack":           rack_i + 1,
+                "slot":           slot_i + 1,
+                "rack_positions": sorted(m.miner_rank for m in disp_orig),
+                "remove":         [{"name": m.name, "rarity": m.rarity or "common"} for m in disp_orig],
+                "add":            [{"name": m.name, "rarity": m.rarity or "common"} for m in disp_add],
+                "delta_eff":      round(slot_deltas.get(slot_key, 0.0), 1),
+            })
+        return swaps
+
+    # Legacy fallback: apply each physical swap sequentially in sorted-slot
+    # order, measuring marginal delta each time.
+    current = list(original)
     for slot_key in changed_keys:
         room_i, rack_i, slot_i = slot_key
         orig_ms = orig_by_slot.get(slot_key, [])
@@ -782,13 +969,14 @@ def compute_swaps(
         current = [m for m in current if id(m) not in remove_ids] + add_ms
         _, _, eff_after = total_power(current, set_groups)
 
+        disp_orig, disp_add = _diff_slot_entries(orig_ms, add_ms)
         swaps.append({
             "room":           room_i + 1,
             "rack":           rack_i + 1,
             "slot":           slot_i + 1,
-            "rack_positions": sorted(m.miner_rank for m in orig_ms),
-            "remove":         [{"name": m.name, "rarity": m.rarity or "common"} for m in orig_ms],
-            "add":            [{"name": m.name, "rarity": m.rarity or "common"} for m in add_ms],
+            "rack_positions": sorted(m.miner_rank for m in disp_orig),
+            "remove":         [{"name": m.name, "rarity": m.rarity or "common"} for m in disp_orig],
+            "add":            [{"name": m.name, "rarity": m.rarity or "common"} for m in disp_add],
             "delta_eff":      round(eff_after - eff_before, 1),
         })
     return swaps
@@ -970,6 +1158,7 @@ def main(dry_run: bool = False, use_max: bool = False, use_min: bool = False) ->
     placed = list(original_placed)
     iteration = 0
     current_adj = adj0
+    applied_steps: list[tuple[tuple[int, int, int], float]] = []
 
     while True:
         result = find_best_swap(placed, inv_pool, rooms, miners_db, set_groups,
@@ -984,12 +1173,34 @@ def main(dry_run: bool = False, use_max: bool = False, use_min: bool = False) ->
             else:
                 print("No further improvements found.")
             break
-        delta, remove, add_entries = result
+        delta, remove, add_entries, extra = result
         add_names = ", ".join(e["name"] for e in add_entries)
         rem_names = ", ".join(m.name for m in remove)
         print(f"  Swap {iteration+1}: remove [{rem_names}]  +{delta:,.1f} Th/s")
         print(f"           add    [{add_names}]")
-        placed = apply_swap(placed, inv_pool, remove, add_entries, miners_db)
+        if extra is not None and extra.get("type") == "F":
+            # add_entries[:2] (1-cell pair) -> remove[0]'s freed slot
+            # add_entries[2:] (2-cell)      -> remove[1]'s freed slot
+            m_pair, m_filler = remove
+            ca, cb, z = add_entries
+            delta_pair = _delta_power(
+                placed, [m_pair],
+                [ca["name"], cb["name"]], [ca["power_th"], cb["power_th"]],
+                [ca["bonus_pct"], cb["bonus_pct"]], [ca["rarity"], cb["rarity"]],
+                set_groups=set_groups,
+            )
+            delta_filler = _delta_power(
+                placed, [m_filler],
+                [z["name"]], [z["power_th"]], [z["bonus_pct"]], [z["rarity"]],
+                set_groups=set_groups,
+            )
+            applied_steps.append(((m_pair.room_idx, m_pair.rack_idx, m_pair.slot_idx), delta_pair))
+            applied_steps.append(((m_filler.room_idx, m_filler.rack_idx, m_filler.slot_idx), delta_filler))
+            placed = apply_swap(placed, inv_pool, [m_pair], [ca, cb], miners_db)
+            placed = apply_swap(placed, inv_pool, [m_filler], [z], miners_db)
+        else:
+            applied_steps.append(((remove[0].room_idx, remove[0].rack_idx, remove[0].slot_idx), delta))
+            placed = apply_swap(placed, inv_pool, remove, add_entries, miners_db)
         # Update current adjusted power for cap tracking
         _raw_c, _bon_c, _ = total_power(placed, set_groups)
         _spc, _sre = (set_group_bonus([m.name.lower() for m in placed], set_groups)
@@ -1045,7 +1256,7 @@ def main(dry_run: bool = False, use_max: bool = False, use_min: bool = False) ->
             print(f"  (Reported includes external offset {external_offset:+,.1f} Th/s)")
 
     # Collapse chains → minimal physical swaps
-    swaps = compute_swaps(original_placed, placed, set_groups)
+    swaps = compute_swaps(original_placed, placed, set_groups, applied_steps)
     print(f"\n=== {len(swaps)} physical swap(s) to make ===")
     for idx, s in enumerate(swaps, 1):
         rem   = " + ".join(f"{e['name']} ({e['rarity']})" for e in s["remove"])

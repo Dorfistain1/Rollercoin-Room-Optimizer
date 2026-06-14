@@ -597,14 +597,17 @@ def _run_optimizer_virtual(
     set_groups: list,
     locked_set: set,
     set_bonus_pct: float = 0.0,
-) -> tuple[list, list, float]:
+) -> tuple[list, list, float, list[tuple[tuple[int, int, int], float]]]:
     """
     Run the greedy optimizer loop on the virtual post-merge state.
-    Returns (original_placed, final_placed, set_bonus_pct).
+    Returns (original_placed, final_placed, set_bonus_pct, applied_steps).
     set_bonus_pct must be calibrated against the REAL room state before calling.
+    applied_steps is the ordered (slot_key, delta) list for compute_swaps —
+    see its docstring for why this matters.
     """
     original_placed = list(placed)
     current = list(placed)
+    applied_steps: list[tuple[tuple[int, int, int], float]] = []
 
     raw0, bonus0, eff0 = total_power(current, set_groups)
     set_pct_0, set_raw_0 = (
@@ -624,12 +627,32 @@ def _run_optimizer_virtual(
                                 set_bonus_pct=set_bonus_pct)
         if result is None:
             break
-        delta, remove, add_entries = result
+        delta, remove, add_entries, extra = result
         add_names = ", ".join(e["name"] for e in add_entries)
         rem_names = ", ".join(m.name for m in remove)
         print(f"  Swap {iteration + 1}: remove [{rem_names}]  +{delta:,.1f} Th/s")
         print(f"           add    [{add_names}]")
-        current = apply_swap(current, inv_pool, remove, add_entries, miners_db)
+        if extra is not None and extra.get("type") == "F":
+            m_pair, m_filler = remove
+            ca, cb, z = add_entries
+            delta_pair = _delta_power(
+                current, [m_pair],
+                [ca["name"], cb["name"]], [ca["power_th"], cb["power_th"]],
+                [ca["bonus_pct"], cb["bonus_pct"]], [ca["rarity"], cb["rarity"]],
+                set_groups=set_groups,
+            )
+            delta_filler = _delta_power(
+                current, [m_filler],
+                [z["name"]], [z["power_th"]], [z["bonus_pct"]], [z["rarity"]],
+                set_groups=set_groups,
+            )
+            applied_steps.append(((m_pair.room_idx, m_pair.rack_idx, m_pair.slot_idx), delta_pair))
+            applied_steps.append(((m_filler.room_idx, m_filler.rack_idx, m_filler.slot_idx), delta_filler))
+            current = apply_swap(current, inv_pool, [m_pair], [ca, cb], miners_db)
+            current = apply_swap(current, inv_pool, [m_filler], [z], miners_db)
+        else:
+            applied_steps.append(((remove[0].room_idx, remove[0].rack_idx, remove[0].slot_idx), delta))
+            current = apply_swap(current, inv_pool, remove, add_entries, miners_db)
         _r, _b, _ = total_power(current, set_groups)
         _sp, _sr  = set_group_bonus([m.name.lower() for m in current], set_groups) if set_groups else (0.0, 0.0)
         current_adj = _r * (1.0 + (_b + _sp + set_bonus_pct) / 100.0) + _sr
@@ -638,7 +661,7 @@ def _run_optimizer_virtual(
     if iteration == 0:
         print("  Virtual room is already optimal.")
 
-    return original_placed, current, set_bonus_pct
+    return original_placed, current, set_bonus_pct, applied_steps
 
 
 # ── Printing ───────────────────────────────────────────────────────────────────
@@ -981,13 +1004,13 @@ def run_merge_planning(
     print(f"    Adjusted power : {current_power_adj:>12,.1f} Th/s")
 
     inv_pool_copy = deepcopy(virtual_inv)
-    original_virtual, final_placed, set_bonus = _run_optimizer_virtual(
+    original_virtual, final_placed, set_bonus, applied_steps = _run_optimizer_virtual(
         virtual_placed, inv_pool_copy, rooms, miners_db, set_groups, locked_set,
         set_bonus_pct=set_bonus,
     )
 
     # Compute physical swaps
-    raw_swaps = compute_swaps(original_virtual, final_placed, set_groups)
+    raw_swaps = compute_swaps(original_virtual, final_placed, set_groups, applied_steps)
 
     # Annotate swaps that fill slots freed by merges
     merged_miner_names = {s["miner_name"].lower() for s in merge_steps}
