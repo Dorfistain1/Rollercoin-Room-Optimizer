@@ -339,7 +339,9 @@ def main() -> None:
                         help="Only show output if the target minimum power can be reached.")
     parser.add_argument("--merge", dest="merge_budget", type=float, default=None,
                         metavar="RLT",
-                        help="RLT budget for merge planning. Requires parts.html in html_page/.")
+                        help="RLT budget for merge planning. Pass -1 to ignore RLT cost "
+                             "(parts/efficiency/gain limits still apply). "
+                             "Requires parts.html in html_page/.")
     args, _ = parser.parse_known_args()
 
     # Ensure required directories exist (fresh installs from zip won't have them)
@@ -566,7 +568,8 @@ def main() -> None:
 
     # ── Phase 11: run optimizer (or merge planner) ───────────────────────
     if args.merge_budget is not None:
-        print(f"\n=== Phase 11: merge planning (budget: {args.merge_budget:.3f} RLT) ===")
+        _budget_label = "RLT cost ignored" if args.merge_budget < 0 else f"budget: {args.merge_budget:.3f} RLT"
+        print(f"\n=== Phase 11: merge planning ({_budget_label}) ===")
         import merge_planner as _mp
         import optimizer as _opt_m
         _rooms    = _opt_m.load_all_rooms()
@@ -607,6 +610,7 @@ def main() -> None:
         _ms  = _merge_result.get("merge_steps", [])
         _sw  = _merge_result.get("optimizer_swaps", [])
         _cur = _merge_result.get("current_power_adj", 0.0)
+        _rlt = _merge_result.get("rlt_used", 0.0)
         _mg  = sum(s["net_power_gain_th"] for s in _ms)
         _sg  = sum(s["delta_eff"] for s in _sw)
         print(f"\n{'=' * 60}")
@@ -616,6 +620,7 @@ def main() -> None:
         print(f"  Net swap gain              : +{_sg:>11,.1f} Th/s")
         print(f"  {'─' * 42}")
         print(f"  Estimated final power      : {_cur + _mg + _sg:>12,.1f} Th/s")
+        print(f"  RLT spent on merges        : {_rlt:>12,.3f} RLT")
         print(f"{'=' * 60}")
 
     # ── Phase 13: cleanup ─────────────────────────────────────────────────

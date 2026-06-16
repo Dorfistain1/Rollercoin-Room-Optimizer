@@ -101,6 +101,7 @@ python app/main.py
 | `--max` | After entering your current in-game bonus, you are also asked for a **maximum power target** (Th/s). The optimizer will only apply swaps that keep your total adjusted power at or below that value — useful for staying at the top of a league tier rather than overshooting into the next one. |
 | `--min` | You are asked for a **minimum power target** (Th/s). If even the fully-optimised configuration cannot reach that value, no swap output is shown and you get a "not reachable" message instead. |
 | `--merge <RLT>` | Enable **merge planning** with the given RLT budget. Finds the best miner merges you can afford, then runs the optimizer on the resulting post-merge state. Requires `parts.html` in `html_page/` (see [Merge planning](#merge-planning) below). |
+| `--merge -1` | Same as above, but **ignores RLT cost** entirely — merges are only limited by owned parts, the efficiency threshold, and gain > 0. |
 
 Both flags can be used together to define a target range. The optimizer will maximise power up to `--max` and then verify the result is at or above `--min`. If `--min > --max` the pipeline rejects the range and exits early.
 
@@ -205,14 +206,21 @@ python app/main.py --merge 15.0
 #          then set-bonus offset (same as normal run)
 ```
 
+Pass `-1` instead of a budget to ignore RLT cost entirely — merges are then
+only limited by owned parts, the efficiency threshold, and gain > 0:
+
+```bash
+python app/main.py --merge -1
+```
+
 The pipeline will:
 
 1. Parse your owned parts from `parts.html`.
 2. Fetch merge costs from minaryganar.com for every miner that has 2+ copies across your rooms and inventory.
 3. Show the efficiency distribution and ask for a minimum threshold — merges below it are skipped.
-4. Greedily select the best merges within your RLT and parts budget.
+4. Greedily select the best merges within your RLT and parts budget (or, with `-1`, within parts/efficiency/gain limits only).
 5. Run the optimizer on the simulated post-merge state.
-6. Print and save a combined **merge + placement plan**.
+6. Print and save a combined **merge + placement plan**, including a final **RLT spent on merges** total.
 
 ### Output
 

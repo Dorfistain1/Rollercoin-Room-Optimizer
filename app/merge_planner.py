@@ -2,6 +2,7 @@
 merge_planner.py — Find optimal miner merges and produce a combined merge + placement plan.
 
 Activated by  python main.py --merge <rlt_budget>
+              (pass -1 to ignore RLT cost — parts/efficiency/gain limits still apply)
 
 Flow:
   0. Detect and parse parts.html from html_page/ (rollercoin.com/storage page).
@@ -380,9 +381,12 @@ def select_merges(
       - Produce a miner that would improve the virtual room (gain > 0).
     Returns (merge_steps, virtual_placed, virtual_inv_pool, merged_positions).
     merged_positions: {(room_idx, rack_idx, slot_idx): {"name": str, "rarity": str}}
+
+    rlt_budget < 0 (e.g. -1) means RLT cost is ignored entirely — only the
+    parts, efficiency, and gain constraints apply.
     """
     steps: list[dict] = []
-    remaining_rlt = rlt_budget
+    remaining_rlt = float("inf") if rlt_budget < 0 else rlt_budget
     remaining_parts = dict(owned_parts)
     merged_positions: dict[tuple, dict] = {}
 
@@ -686,8 +690,9 @@ def print_merge_plan(
             k = (p["type"], p["level"])
             total_parts[k] = total_parts.get(k, 0) + p["qty"]
 
+    budget_str = "RLT cost ignored" if rlt_budget < 0 else f"budget: {rlt_budget:,.3f} RLT"
     print(f"\n{'=' * 60}")
-    print(f"  MERGE + PLACEMENT PLAN  (budget: {rlt_budget:,.3f} RLT)")
+    print(f"  MERGE + PLACEMENT PLAN  ({budget_str})")
     print(f"{'=' * 60}")
 
     if merge_steps:
@@ -703,7 +708,10 @@ def print_merge_plan(
             print(f"      Gain    : +{s['net_power_gain_th']:,.1f} Th/s  ({s['efficiency_ratio']:,.1f} Th/s per RLT)")
             print()
 
-        print(f"  Budget used: {total_rlt:.3f} / {rlt_budget:.3f} RLT")
+        if rlt_budget < 0:
+            print(f"  RLT spent: {total_rlt:.3f} RLT (cost ignored)")
+        else:
+            print(f"  Budget used: {total_rlt:.3f} / {rlt_budget:.3f} RLT")
         if total_parts:
             parts_list = "  |  ".join(
                 f"{t.capitalize()} L{lvl} ×{qty:,}" for (t, lvl), qty in sorted(total_parts.items())
@@ -932,6 +940,9 @@ def run_merge_planning(
     """
     Full merge planning pipeline. Returns a result dict with merge steps and
     swap plan, or None if planning was aborted.
+
+    rlt_budget < 0 (e.g. -1) ignores RLT cost entirely — merges are still
+    limited by owned parts, efficiency threshold, and gain > 0.
 
     Saves:
       data/merge_plan.json
