@@ -306,15 +306,22 @@ def parse_inventory(
             if m:
                 bonus_pct = float(m.group(1).replace(",", ""))
 
-        # Try to read rarity from badge img alt (same convention as placed miners)
+        # Try to read rarity from badge img alt (same convention as placed miners).
+        # Legacy badges use a different alt text here than in the room view
+        # ("item-lvl-old" vs "Rating star") — both must be treated as legacy,
+        # otherwise int(alt) fails and falls through to a normal-rarity guess.
         rarity = "common"
         lvl_img = badge.find("img")
         if lvl_img:
-            try:
-                idx = int(lvl_img.get("alt", "0"))
-                rarity = RARITIES[idx] if 0 <= idx < len(RARITIES) else "common"
-            except (ValueError, TypeError):
-                rarity = "common"
+            alt = lvl_img.get("alt", "0")
+            if alt in ("Rating star", "item-lvl-old"):
+                rarity = "legacy"
+            else:
+                try:
+                    idx = int(alt)
+                    rarity = RARITIES[idx] if 0 <= idx < len(RARITIES) else "common"
+                except (ValueError, TypeError):
+                    rarity = "common"
         # Fallback: infer rarity from power_th if miners_index is available
         if rarity == "common" and power_th and miners_index:
             rec = miners_index.get(name.lower())

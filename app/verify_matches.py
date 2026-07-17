@@ -72,15 +72,32 @@ def _find_image_for_slug(slug: str) -> str:
     return slug + ".gif"  # fallback placeholder name
 
 
+def _iter_inventory_miners() -> list[dict]:
+    """Return the combined miners list from inventory.json + inventory_1cell.json."""
+    items: list[dict] = []
+    for fname in ("inventory.json", "inventory_1cell.json"):
+        p = _ROOT / "data" / fname
+        if not p.exists():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        items.extend(data.get("miners", []))
+    return items
+
+
 def _collect_legacy_miners() -> None:
     """
-    Scan all placed_room*.json files for miners with rarity 'legacy' and
-    add them to match_log.json (status 'legacy') if not already present.
-    Called once before opening the verify window so the user can fill in
-    power and bonus for miners the minaryganar.com site cannot provide.
+    Scan all placed_room*.json files and the inventory for miners with rarity
+    'legacy' and add them to match_log.json (status 'legacy') if not already
+    present. Called once before opening the verify window so the user can
+    fill in power and bonus for miners the minaryganar.com site cannot provide.
     """
     entries = _load_log()
     existing_slugs = {e["slug"] for e in entries}
+    existing_keys  = {(_norm(e.get("html_name", "")), "legacy")
+                       for e in entries if e.get("status") == "legacy"}
 
     placed_dir = _ROOT / "data"
     added = 0
@@ -94,7 +111,8 @@ def _collect_legacy_miners() -> None:
                 if miner.get("rarity") != "legacy":
                     continue
                 slug = miner["slug"]
-                if slug in existing_slugs:
+                key  = (_norm(miner.get("name", slug)), "legacy")
+                if slug in existing_slugs or key in existing_keys:
                     continue
                 entries.append({
                     "slug":       slug,
@@ -104,7 +122,29 @@ def _collect_legacy_miners() -> None:
                     "status":     "legacy",
                 })
                 existing_slugs.add(slug)
+                existing_keys.add(key)
                 added += 1
+
+    for miner in _iter_inventory_miners():
+        if miner.get("rarity") != "legacy":
+            continue
+        name = miner.get("name", "")
+        key  = (_norm(name), "legacy")
+        if key in existing_keys:
+            continue
+        slug = _norm(name)
+        if slug in existing_slugs:
+            continue
+        entries.append({
+            "slug":       slug,
+            "html_name":  name,
+            "found_name": "",
+            "image":      _find_image_for_slug(slug),
+            "status":     "legacy",
+        })
+        existing_slugs.add(slug)
+        existing_keys.add(key)
+        added += 1
 
     if added:
         _save_log(entries)
@@ -113,14 +153,17 @@ def _collect_legacy_miners() -> None:
 
 def _collect_missing_data_miners() -> None:
     """
-    Scan all placed_room*.json files for miners whose power is missing or zero in
-    miners_data.json (fetch failed or data incomplete).  Adds them to match_log.json
-    with status 'missing_data' so the user can fill in values manually.
+    Scan all placed_room*.json files and the inventory for miners whose power
+    is missing or zero in miners_data.json (fetch failed or data incomplete).
+    Adds them to match_log.json with status 'missing_data' so the user can
+    fill in values manually.
     """
     import re as _re
 
     entries = _load_log()
     existing_slugs = {e["slug"] for e in entries}
+    existing_keys  = {(_norm(e.get("html_name", "")), e.get("rarity", "common"))
+                       for e in entries if e.get("status") == "missing_data"}
 
     db_path = _ROOT / "miners/miners_data.json"
     db: list[dict] = []
@@ -131,7 +174,7 @@ def _collect_missing_data_miners() -> None:
             pass
 
     def _n(s: str) -> str:
-        s = s.lower().replace("'", "").replace("\u2019", "").replace("-", "_")
+        s = s.lower().replace("'", "").replace("’", "").replace("-", "_")
         return _re.sub(r"[^\w]+", "_", s).strip("_")
 
     db_index = {_n(m["name"]): m for m in db}
@@ -147,11 +190,12 @@ def _collect_missing_data_miners() -> None:
             for miner in rack:
                 if miner.get("rarity") == "legacy":
                     continue  # handled by _collect_legacy_miners
-                slug = miner.get("slug", "")
-                if slug in existing_slugs:
-                    continue
+                slug   = miner.get("slug", "")
                 name   = miner.get("name", slug)
                 rarity = miner.get("rarity") or "common"
+                key    = (_n(name), rarity)
+                if slug in existing_slugs or key in existing_keys:
+                    continue
                 rec    = db_index.get(_n(name))
                 power  = None
                 if rec:
@@ -168,7 +212,43 @@ def _collect_missing_data_miners() -> None:
                     "status":     "missing_data",
                 })
                 existing_slugs.add(slug)
+                existing_keys.add(key)
                 added += 1
+
+    # Inventory rows carry their own power_th/bonus_pct straight off the card,
+    # so they're only "missing data" if that inline value is itself absent
+    # AND the DB has no usable fallback for the row's rarity tier.
+    for miner in _iter_inventory_miners():
+        if miner.get("rarity") == "legacy":
+            continue  # handled by _collect_legacy_miners
+        if miner.get("power_th") and miner.get("bonus_pct") is not None:
+            continue  # self-contained — nothing to fill in
+        name   = miner.get("name", "")
+        rarity = miner.get("rarity") or "common"
+        key    = (_n(name), rarity)
+        if key in existing_keys:
+            continue
+        rec   = db_index.get(_n(name))
+        power = None
+        if rec:
+            tier  = (rec.get("rarities") or {}).get(rarity) or {}
+            power = tier.get("power_th")
+        if power:
+            continue  # DB has valid data — skip
+        slug = _n(name)
+        if slug in existing_slugs:
+            continue
+        entries.append({
+            "slug":       slug,
+            "html_name":  name,
+            "found_name": rec["name"] if rec else "",
+            "image":      _find_image_for_slug(slug),
+            "rarity":     rarity,
+            "status":     "missing_data",
+        })
+        existing_slugs.add(slug)
+        existing_keys.add(key)
+        added += 1
 
     if added:
         _save_log(entries)
