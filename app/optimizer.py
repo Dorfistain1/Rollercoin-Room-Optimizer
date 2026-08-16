@@ -986,7 +986,8 @@ def compute_swaps(
 # Main
 # ---------------------------------------------------------------------------
 
-def main(dry_run: bool = False, use_max: bool = False, use_min: bool = False) -> None:
+def main(dry_run: bool = False, use_max: bool = False, use_min: bool = False,
+         add_delta: float | None = None) -> None:
     # Remove any stale swap plan from a previous run so Phase 12 only fires
     # when this run actually produces swaps.
     _swaps_path = _ROOT / "data/optimizer_swaps.json"
@@ -1083,8 +1084,9 @@ def main(dry_run: bool = False, use_max: bool = False, use_min: bool = False) ->
     # this offset so the overall in-game total remains within the user's limit.
     reported_eff: float | None = None
     external_offset: float = 0.0
-    if use_max:
-        print("  Since --max was requested, enter the CURRENT effective power shown in-game (Th/s).")
+    if use_max or add_delta is not None:
+        _reason = "--max" if use_max else "--add"
+        print(f"  Since {_reason} was requested, enter the CURRENT effective power shown in-game (Th/s).")
         print("  This may include temporary/extra sources (rack power, games).")
         raw_reported = input("  Reported effective > ").strip().replace(",", ".").replace(" ", "").rstrip("Tt")
         if raw_reported:
@@ -1115,7 +1117,12 @@ def main(dry_run: bool = False, use_max: bool = False, use_min: bool = False) ->
             except ValueError:
                 print("  [!] Invalid number — --min constraint ignored.")
 
-    if use_max:
+    if add_delta is not None:
+        _base = reported_eff if reported_eff is not None else adj0
+        power_cap = _base + add_delta
+        print(f"  --add {add_delta:,.1f} Th/s requested — target capped at "
+              f"{power_cap:,.1f} Th/s (current {_base:,.1f} + {add_delta:,.1f}).")
+    elif use_max:
         print("  Enter the MAXIMUM power you want to achieve (Th/s, same unit as above).")
         print("  The optimizer will get as close as possible without going over.")
         raw_max = input("  Max > ").strip().replace(",", ".").replace(" ", "").rstrip("Tt")
@@ -1277,4 +1284,12 @@ def main(dry_run: bool = False, use_max: bool = False, use_min: bool = False) ->
 
 if __name__ == "__main__":
     dry = "--dry-run" in sys.argv
-    main(dry_run=dry, use_max="--max" in sys.argv, use_min="--min" in sys.argv)
+    _add_delta = None
+    if "--add" in sys.argv:
+        _idx = sys.argv.index("--add")
+        try:
+            _add_delta = float(sys.argv[_idx + 1])
+        except (IndexError, ValueError):
+            print("  [!] --add requires a numeric Th/s value — ignoring.")
+    main(dry_run=dry, use_max="--max" in sys.argv, use_min="--min" in sys.argv,
+         add_delta=_add_delta)

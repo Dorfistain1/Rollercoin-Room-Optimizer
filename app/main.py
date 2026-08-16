@@ -337,12 +337,21 @@ def main() -> None:
                         help="Cap optimised power at a user-specified league boundary.")
     parser.add_argument("--min", dest="use_min", action="store_true",
                         help="Only show output if the target minimum power can be reached.")
+    parser.add_argument("--add", dest="add_delta", type=float, default=None,
+                        metavar="TH",
+                        help="Add up to this much power (Th/s) via swaps. The optimizer "
+                             "figures out your current power itself and targets "
+                             "current + this amount, never going over — no manual math "
+                             "needed like with --max.")
     parser.add_argument("--merge", dest="merge_budget", type=float, default=None,
                         metavar="RLT",
                         help="RLT budget for merge planning. Pass -1 to ignore RLT cost "
                              "(parts/efficiency/gain limits still apply). "
                              "Requires parts.html in html_page/.")
     args, _ = parser.parse_known_args()
+
+    if args.use_max and args.add_delta is not None:
+        parser.error("--max and --add are mutually exclusive — pick one.")
 
     # Ensure required directories exist (fresh installs from zip won't have them)
     HTML_DIR.mkdir(parents=True, exist_ok=True)
@@ -590,11 +599,11 @@ def main() -> None:
             # Parts file missing or no candidates — fall back to normal optimizer
             print("\n=== Phase 11 fallback: running normal optimizer ===")
             import optimizer as _opt
-            _opt.main(use_max=args.use_max, use_min=args.use_min)
+            _opt.main(use_max=args.use_max, use_min=args.use_min, add_delta=args.add_delta)
     else:
         print("\n=== Phase 11: running optimizer ===")
         import optimizer as _opt
-        _opt.main(use_max=args.use_max, use_min=args.use_min)
+        _opt.main(use_max=args.use_max, use_min=args.use_min, add_delta=args.add_delta)
 
     # ── Phase 12: visualise swaps ───────────────────────────────────────
     _swaps_path = OUT_DIR / "optimizer_swaps.json"
