@@ -16,6 +16,7 @@ Scrapes your [RollerCoin](https://rollercoin.com/?r=kyaf3h0b) rooms from saved H
 | `app/verify_matches.py` | UI to confirm or reject auto-matched miner names. |
 | `app/refetch_missing.py` | Re-fetches miners whose power/bonus data is missing. |
 | `app/reset.py` | Deletes all generated data and returns the project to a clean state. |
+| `app/league_bridge/app.py` | GUI — finds the power needed to "bridge" into your next RollerCoin league(s), per coin — see [League bridge search](#league-bridge-search). |
 
 ## Setup
 Clone this repository (HTTPS):
@@ -43,6 +44,12 @@ After cloning/opening the folder, install dependencies:
 
 ```bash
 pip install -r requirements.txt
+```
+
+If you want to use the [league bridge search](#league-bridge-search) tool, also install its headless browser once:
+
+```bash
+python -m playwright install chromium
 ```
 
 
@@ -243,6 +250,75 @@ The pipeline will:
 ### Chain merging
 
 The planner handles chain merges automatically. If merging two uncommon miners produces a rare, and you already have another rare of the same type, the planner can then merge the two rares into an epic — all within the same budget run. Chain dependencies are shown in the output and linked in `merge_plan.json` via `depends_on_step`.
+
+---
+
+## League bridge search
+
+RollerCoin's league system creates a sawtooth earnings curve: your MONTHLY $
+earnings climb as your power grows, then crossing into a new league resets
+the competition (total league power jumps) and your earnings drop — often by
+around 50% — even though your power just went up. `app/league_bridge/search.py`
+drives [rollercoincalculator.app](https://rollercoincalculator.app/en) headlessly
+(via Playwright) to find the minimum power, per coin, where your monthly $
+earnings climb back to at least what you're making right now — the "bridge"
+point on the other side of the drop. That recovery point isn't always in the
+very next league; if that league's own ceiling still isn't enough, the search
+keeps going into the one after it.
+
+This is independent of the rest of the pipeline — it doesn't read your rooms
+or inventory, it queries the calculator site directly and reports a Th/s
+target you can feed into `--min`/`--add` on `app/optimizer.py` by hand.
+
+### Run
+
+```bash
+python app/league_bridge/app.py
+```
+
+One window: coin checkboxes (pre-checked from your last selection, saved to
+`data/coin_selection.json` on every change so future launches don't start
+from a blank slate), a current-power field, and a Search button. Progress
+prints into the log box as it runs.
+
+When it's done, a bar chart appears: 0% is your current earnings for every
+coin. Bars are green at/above your current earnings, red below, gray if a
+coin isn't mineable at all at that power (some game tokens stop appearing in
+higher leagues) — each labeled with the coin's new value and the +/- change
+from baseline.
+
+Every query the search makes already returns every coin's figures for free,
+so each bridge found along the way is kept as a **page** you can flip
+through with Prev/Next — no need to re-run the search to compare different
+power levels while you decide which coin to go for. Browsing starts at the
+first bridge found; the last page ("Shared target") is the highest of the
+individual per-coin bridge powers — the point where every selected coin is
+at/above its own baseline *individually*. A coin can still show red there
+even after finding its own bridge, if reaching some other coin's (higher)
+bridge means crossing one more league boundary of its own along the way —
+flip forward to that coin's own bridge page to see its optimistic, isolated
+result instead.
+
+> The calculator site rate-limits its own Fetch button to roughly one query
+> every 9-10 seconds, and the search does the same — a run checking a few
+> coins across a couple of league boundaries typically takes a few minutes.
+> Searching several coins at once doesn't multiply that time: every query
+> already returns every coin's figures, so one shared stream of queries
+> resolves all of them, and a coin can bridge as a side effect of probing
+> another's search. Transient site hiccups (a slow price fetch, a dropped
+> toast) are retried automatically; if one still fails repeatedly, the search
+> ends early with whatever it already found rather than losing the run.
+
+`select_coins.py` and `search.py` also work standalone from the command line
+if you don't want the GUI — `search.py` opens the coin picker for you if
+`data/coin_selection.json` doesn't exist yet.
+
+### Output
+
+| Path | Description |
+|---|---|
+| `data/coin_selection.json` | Coins to search — saved by the GUI, or by `select_coins.py` |
+| `data/league_bridge.json` | Per-coin bridge power/league, the shared target power, and every browsable page (power/league + all coins' figures at that point) |
 
 ---
 

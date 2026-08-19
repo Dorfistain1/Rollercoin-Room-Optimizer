@@ -1,0 +1,312 @@
+"""
+search.py — Find how much power you need to "bridge the gap" into your next
+RollerCoin league(s), per coin.
+
+RollerCoin leagues work like a sawtooth wave: earnings climb steadily as your
+power grows, then crossing into a new league resets the competition (total
+league power jumps) and your MONTHLY $ earnings drop — often by ~50% — even
+though your power just went up. This script drives rollercoincalculator.app
+headlessly to find the minimum power, per selected coin, where your monthly
+$ earnings climb back to at least what you're making right now. That
+recovery point can land in the very next league or, if that league's own top
+isn't enough, one or two leagues further up — the search keeps going either way.
+
+Every query already returns EVERY coin's figures at once (not just the one being
+searched for), so searching multiple coins doesn't re-walk the same power range
+per coin — one shared stream of queries checks all pending coins against every
+result, and a coin can resolve as a side effect of probing another's bracket.
+
+Usage:
+    python app/league_bridge/search.py
+
+    First run (or whenever you want to change coins) prompts a coin picker
+    (select_coins.py). After that just enter your current power in Th/s —
+    same unit and same "adjusted effective power" the rest of this project's
+    optimizer uses.
+
+Output:
+    Prints a bridge-power table (one row per selected coin) to the console
+    and saves it to data/league_bridge.json.
+
+Note: relies on rollercoincalculator.app's own ~9-10s Fetch cooldown, so a
+search with several coins/leagues to cross can take a few minutes.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Callable
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+sys.path.insert(0, str(Path(__file__).parent))
+from rc_calculator_client import RollerCoinCalcClient, CalcResult, ALL_TICKERS, format_value
+
+DATA_DIR = Path(__file__).parent.parent.parent / "data"
+SELECTION_JSON = DATA_DIR / "coin_selection.json"
+OUTPUT_JSON = DATA_DIR / "league_bridge.json"
+
+COARSE_FACTOR = 1.15    # ~15% power step per coarse-walk query
+BRACKET_TOLERANCE = 0.0015  # stop refining a coin's bracket once it's this tight (relative)
+MAX_LEAGUES = 8         # safety cap: stop searching after crossing this many league boundaries
+MAX_QUERIES = 120       # safety cap: absolute query budget for a whole run
+MAX_CONSECUTIVE_FAILURES = 3  # give up (gracefully, keeping whatever was already found) after this many failed queries in a row
+
+
+def _prompt_power() -> float:
+    print("Enter your CURRENT power (Th/s, same 'adjusted effective power' the optimizer prints).")
+    while True:
+        raw = input("  Power > ").strip().replace(",", ".").replace(" ", "").rstrip("Tt")
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+        print("  Enter a positive number.")
+
+
+def _load_coin_selection() -> list[str]:
+    if not SELECTION_JSON.exists():
+        print("No coin selection found — opening picker...")
+        import select_coins as _sc
+        _sc.main()
+    selected = json.loads(SELECTION_JSON.read_text(encoding="utf-8"))
+    if not selected:
+        print("No coins selected — nothing to search.")
+        sys.exit(0)
+    return selected
+
+
+def _snapshot_page(label: str, coin: str | None, baseline_usd: dict[str, float], result: CalcResult) -> dict:
+    """A full all-coins snapshot at one power point, relative to `baseline_usd`. Every
+    query already returns every coin's figure for free, so each bridge found along
+    the way (not just the final shared target) can be kept as a browsable "page" —
+    no need to re-run the search just to compare a different power/coin combo."""
+    monthly = {c: result.monthly_usd.get(c) for c in ALL_TICKERS}
+    pct: dict[str, float | None] = {}
+    for c in ALL_TICKERS:
+        b = baseline_usd.get(c)
+        v = monthly.get(c)
+        pct[c] = ((v - b) / b * 100) if (b is not None and b != 0 and v is not None) else None
+    return {
+        "label": label,
+        "coin": coin,
+        "power_th": result.power_th,
+        "league": result.league,
+        "monthly_usd": monthly,
+        "pct_change": pct,
+    }
+
+
+def run_search(
+    client: RollerCoinCalcClient,
+    current_power: float,
+    coins: list[str],
+    on_progress: Callable[[str], None] = print,
+) -> dict:
+    """Every query the client makes returns ALL coins' figures, not just the one
+    we're currently interested in — so instead of running a separate coarse walk
+    and refine pass per coin, this drives ONE shared stream of queries and checks
+    every still-pending coin against each result. A coin resolved as a side effect
+    of probing another coin's bracket is exactly as valid as one found "for itself"
+    — the site doesn't care why we asked. Once every pending coin has either
+    resolved or a bracket is open on it, we bisect the tightest open bracket next;
+    otherwise we push the shared coarse frontier forward.
+    """
+    on_progress(f"Baseline query at {current_power:,.1f} Th/s ...")
+    baseline = client.query(current_power)
+    queries = 1
+    on_progress(f"  League: {baseline.league}")
+    for c in coins:
+        val = baseline.monthly_usd.get(c)
+        on_progress(f"  {c:5s} monthly: {format_value(c, val)}" if val is not None else f"  {c:5s} monthly: (not found)")
+
+    targets: dict[str, float] = {}
+    pending: set[str] = set()
+    for c in coins:
+        if c in baseline.monthly_usd:
+            targets[c] = baseline.monthly_usd[c]
+            pending.add(c)
+        else:
+            on_progress(f"  [!] {c} not found on the calculator page — skipping.")
+
+    results: dict[str, dict] = {}
+    pages: list[dict] = []
+
+    # coin -> [lo_p (known to fail), hi_p (known to pass), CalcResult at hi_p]
+    brackets: dict[str, list] = {}
+    prev = baseline          # last point on the shared coarse frontier
+    p = current_power
+    leagues_crossed = 0
+    consecutive_failures = 0
+
+    def resolve(coin: str, result: CalcResult) -> None:
+        results[coin] = {
+            "power_th": result.power_th,
+            "league": result.league,
+            "monthly_usd": result.monthly_usd.get(coin),
+            "gap_th": result.power_th - current_power,
+        }
+        pending.discard(coin)
+        brackets.pop(coin, None)
+        pages.append(_snapshot_page(f"{coin} bridge", coin, baseline.monthly_usd, result))
+        on_progress(f"  [OK] {coin} bridged at {result.power_th:,.1f} Th/s "
+                    f"(+{result.power_th - current_power:,.1f}) in {result.league} "
+                    f"-> {format_value(coin, result.monthly_usd.get(coin))}")
+
+    while pending and leagues_crossed < MAX_LEAGUES and queries < MAX_QUERIES:
+        if brackets:
+            # Refine whichever open bracket is tightest — but the query still gets
+            # checked against every pending coin below, not just this one.
+            refining_coin = min(brackets, key=lambda c: brackets[c][1] - brackets[c][0])
+            lo, hi, _ = brackets[refining_coin]
+            probe_p = (lo + hi) / 2
+            is_coarse_step = False
+        else:
+            p *= COARSE_FACTOR
+            probe_p = p
+            is_coarse_step = True
+
+        try:
+            cur = client.query(probe_p)
+        except Exception as exc:
+            consecutive_failures += 1
+            on_progress(f"  [!] query at {probe_p:,.1f} Th/s failed ({exc}).")
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                on_progress(f"  [!] {consecutive_failures} failed queries in a row — "
+                            f"stopping early with what's been found so far.")
+                break
+            continue
+        consecutive_failures = 0
+        queries += 1
+
+        if is_coarse_step and cur.league != prev.league:
+            leagues_crossed += 1
+            on_progress(f"  -> crossed into league: {cur.league}  (at {cur.power_th:,.1f} Th/s)")
+
+        for coin in list(pending):
+            target = targets[coin]
+            val = cur.monthly_usd.get(coin)
+            if val is None:
+                continue
+            if coin in brackets:
+                lo, hi, hi_res = brackets[coin]
+                if val >= target and cur.power_th < hi:
+                    brackets[coin] = [lo, cur.power_th, cur]
+                elif val < target and cur.power_th > lo:
+                    brackets[coin] = [cur.power_th, hi, hi_res]
+            elif val >= target:
+                brackets[coin] = [prev.power_th, cur.power_th, cur]
+
+        for coin in list(brackets):
+            lo, hi, hi_res = brackets[coin]
+            if hi - lo <= hi * BRACKET_TOLERANCE:
+                resolve(coin, hi_res)
+
+        if is_coarse_step:
+            prev = cur
+
+    for coin in pending:
+        on_progress(f"  [!] {coin}: no bridge found within {MAX_LEAGUES} leagues / {MAX_QUERIES} queries — giving up.")
+
+    return {
+        "current_power_th": current_power,
+        "current_league": baseline.league,
+        "selected_coins": coins,
+        # Every query returns all coins for free — keep them all so the chart can
+        # show unselected coins too, not just the ones actually bridge-searched.
+        "baseline_monthly_usd": {c: baseline.monthly_usd.get(c) for c in ALL_TICKERS},
+        "bridges": results,
+        "pages": pages,
+    }
+
+
+def run_full(
+    client: RollerCoinCalcClient,
+    current_power: float,
+    coins: list[str],
+    on_progress: Callable[[str], None] = print,
+) -> dict:
+    """run_search(), then settle on one shared target power: the highest per-coin
+    bridge — the point where every selected coin is at/above its own baseline
+    individually. Coins whose own bridge sits below that shared target can still
+    land back under their baseline at it (a further league boundary crossed on the
+    way up) — that's exactly what the chart is for.
+
+    The winning coin's own bridge page is already a full all-coins snapshot at
+    exactly this power (every query returns every coin), queried moments ago — so
+    the "shared target" page reuses it directly instead of re-querying the site."""
+    report = run_search(client, current_power, coins, on_progress)
+    bridges = report["bridges"]
+    bridge_pages = {pg["coin"]: pg for pg in report["pages"] if pg["coin"] is not None}
+
+    if bridges:
+        winning_coin = max(bridges, key=lambda c: bridges[c]["power_th"])
+        source_page = bridge_pages[winning_coin]
+    else:
+        # No coin bridged — nothing rose above baseline, so the "shared target" is
+        # just the baseline itself (0% change everywhere it's known).
+        baseline_usd = report["baseline_monthly_usd"]
+        source_page = {
+            "label": "Current power",
+            "coin": None,
+            "power_th": current_power,
+            "league": report["current_league"],
+            "monthly_usd": dict(baseline_usd),
+            "pct_change": {c: (0.0 if v is not None else None) for c, v in baseline_usd.items()},
+        }
+
+    on_progress(f"\nShared target power: {source_page['power_th']:,.1f} Th/s "
+                f"({source_page['league']}) — reusing that snapshot for every coin.")
+    final_page = dict(source_page)
+    final_page["label"] = "Shared target (all bridged)"
+    final_page["coin"] = None
+    report["pages"].append(final_page)
+
+    report["target_power_th"] = final_page["power_th"]
+    report["target_league"] = final_page["league"]
+    report["final_monthly_usd"] = final_page["monthly_usd"]
+    report["pct_change"] = final_page["pct_change"]
+    return report
+
+
+def main() -> None:
+    coins = _load_coin_selection()
+    print(f"Coins to bridge-search: {', '.join(coins)}")
+    current_power = _prompt_power()
+
+    with RollerCoinCalcClient(headless=True) as client:
+        report = run_full(client, current_power, coins)
+
+    DATA_DIR.mkdir(exist_ok=True)
+    OUTPUT_JSON.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    print(f"\n{'Coin':6s} {'Bridge Th/s':>14s} {'Gap Th/s':>12s} {'League':>14s} {'Monthly':>14s}")
+    for coin in coins:
+        b = report["bridges"].get(coin)
+        if not b:
+            print(f"{coin:6s} {'(not found)':>14s}")
+            continue
+        print(f"{coin:6s} {b['power_th']:>14,.1f} {b['gap_th']:>12,.1f} {b['league']:>14s} "
+              f"{format_value(coin, b['monthly_usd']):>14s}")
+
+    tp = report["target_power_th"]
+    print(f"\nShared target: {tp:,.1f} Th/s (+{tp - current_power:,.1f}) — {report['target_league']}")
+    print(f"{'Coin':6s} {'% change':>10s} {'New value':>14s}")
+    for coin in coins:
+        pct = report["pct_change"].get(coin)
+        val = report["final_monthly_usd"].get(coin)
+        if pct is None:
+            print(f"{coin:6s} {'(n/a)':>10s}")
+        else:
+            print(f"{coin:6s} {pct:>+9.1f}% {format_value(coin, val):>14s}")
+
+    print(f"\nSaved to {OUTPUT_JSON}")
+
+
+if __name__ == "__main__":
+    main()
