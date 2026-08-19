@@ -213,6 +213,10 @@ def run_search(
     for coin in pending:
         on_progress(f"  [!] {coin}: no bridge found within {MAX_LEAGUES} leagues / {MAX_QUERIES} queries — giving up.")
 
+    # Coins can resolve out of order (a shared query can settle a higher-power
+    # bracket before a lower one) — sort pages lowest-power-first for browsing.
+    pages.sort(key=lambda pg: pg["power_th"])
+
     return {
         "current_power_th": current_power,
         "current_league": baseline.league,
@@ -266,6 +270,7 @@ def run_full(
     final_page["label"] = "Shared target (all bridged)"
     final_page["coin"] = None
     report["pages"].append(final_page)
+    report["pages"].sort(key=lambda pg: pg["power_th"])
 
     report["target_power_th"] = final_page["power_th"]
     report["target_league"] = final_page["league"]
