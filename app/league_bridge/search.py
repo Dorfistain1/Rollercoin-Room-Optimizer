@@ -54,6 +54,7 @@ BRACKET_TOLERANCE = 0.0015  # stop refining a coin's bracket once it's this tigh
 MAX_LEAGUES = 8         # safety cap: stop searching after crossing this many league boundaries
 MAX_QUERIES = 120       # safety cap: absolute query budget for a whole run
 MAX_CONSECUTIVE_FAILURES = 3  # give up (gracefully, keeping whatever was already found) after this many failed queries in a row
+MAX_RECONCILE_ROUNDS = 6  # safety cap for the "shared target keeps pushing a coin negative again" loop in run_full
 
 
 def _prompt_power() -> float:
@@ -100,6 +101,64 @@ def _snapshot_page(label: str, coin: str | None, baseline_usd: dict[str, float],
         "monthly_usd": monthly,
         "pct_change": pct,
     }
+
+
+def _search_single_coin(
+    client: RollerCoinCalcClient,
+    coin: str,
+    target: float,
+    start_power: float,
+    on_progress: Callable[[str], None],
+    max_queries: int = 40,
+) -> CalcResult | None:
+    """Coarse-walk forward from start_power, then bisect, until monthly_usd[coin]
+    reaches `target` again. Used by run_full's reconciliation pass: a coin's shared
+    "everyone bridged" target can be higher than that coin's own first bridge (some
+    other coin needed more), and crossing yet another league boundary along the way
+    can drop this coin back under its baseline — this keeps pushing forward for that
+    one coin specifically until it recovers again (or gives up within max_queries)."""
+    p = start_power
+    prev_p = start_power
+    lo = hi = None
+    hi_result: CalcResult | None = None
+    queries = 0
+    consecutive_failures = 0
+
+    while hi_result is None and queries < max_queries:
+        p *= COARSE_FACTOR
+        try:
+            cur = client.query(p)
+        except Exception as exc:
+            consecutive_failures += 1
+            on_progress(f"  [!] query at {p:,.1f} Th/s failed ({exc}) while extending {coin}'s search.")
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                return None
+            continue
+        consecutive_failures = 0
+        queries += 1
+        val = cur.monthly_usd.get(coin)
+        if val is not None and val >= target:
+            lo, hi, hi_result = prev_p, cur.power_th, cur
+            break
+        prev_p = cur.power_th
+
+    if hi_result is None:
+        return None
+
+    while queries < max_queries and hi - lo > hi * BRACKET_TOLERANCE:
+        mid = (lo + hi) / 2
+        try:
+            res = client.query(mid)
+        except Exception:
+            break
+        queries += 1
+        val = res.monthly_usd.get(coin)
+        if val is not None and val >= target:
+            hi, hi_result = mid, res
+        else:
+            lo = mid
+
+    return hi_result
 
 
 def run_search(
@@ -237,24 +296,72 @@ def run_full(
 ) -> dict:
     """run_search(), then settle on one shared target power: the highest per-coin
     bridge — the point where every selected coin is at/above its own baseline
-    individually. Coins whose own bridge sits below that shared target can still
-    land back under their baseline at it (a further league boundary crossed on the
-    way up) — that's exactly what the chart is for.
-
-    The winning coin's own bridge page is already a full all-coins snapshot at
-    exactly this power (every query returns every coin), queried moments ago — so
-    the "shared target" page reuses it directly instead of re-querying the site."""
+    individually. Coins whose own bridge sits below that shared target CAN land
+    back under their baseline at it, if reaching some other coin's higher bridge
+    means crossing one more league boundary of its own along the way. Rather than
+    just reporting that as a fait accompli, this keeps extending any coin that's
+    negative at the current shared target — which can push the target higher
+    still and re-break a coin that was fine a moment ago — until every selected
+    coin actually holds at/above its baseline there, or the reconciliation round
+    cap is hit (in which case the label says so instead of claiming "all bridged")."""
     report = run_search(client, current_power, coins, on_progress)
     bridges = report["bridges"]
+    baseline_usd = report["baseline_monthly_usd"]
     bridge_pages = {pg["coin"]: pg for pg in report["pages"] if pg["coin"] is not None}
 
-    if bridges:
-        winning_coin = max(bridges, key=lambda c: bridges[c]["power_th"])
+    fully_reconciled = True
+    for round_num in range(1, MAX_RECONCILE_ROUNDS + 1):
+        selected_with_bridge = [c for c in coins if c in bridges]
+        if not selected_with_bridge:
+            break
+        winning_coin = max(selected_with_bridge, key=lambda c: bridges[c]["power_th"])
+        target_snapshot = bridge_pages[winning_coin]
+        target_power = target_snapshot["power_th"]
+
+        negative = [
+            c for c in selected_with_bridge
+            if c != winning_coin and (target_snapshot["pct_change"].get(c) or 0) < 0
+        ]
+        if not negative:
+            break
+
+        on_progress(f"\nAt shared target {target_power:,.1f} Th/s, {', '.join(negative)} "
+                    f"{'dips' if len(negative) == 1 else 'dip'} back below baseline — "
+                    f"extending the search for {'it' if len(negative) == 1 else 'them'} "
+                    f"(reconcile round {round_num}/{MAX_RECONCILE_ROUNDS})...")
+        for c in negative:
+            extended = _search_single_coin(client, c, baseline_usd[c], target_power, on_progress)
+            if extended is None:
+                on_progress(f"  [!] {c}: couldn't find a further recovery point — "
+                            f"leaving its earlier (now negative) bridge in place.")
+                fully_reconciled = False
+                continue
+            bridges[c] = {
+                "power_th": extended.power_th,
+                "league": extended.league,
+                "monthly_usd": extended.monthly_usd.get(c),
+                "gap_th": extended.power_th - current_power,
+            }
+            new_page = _snapshot_page(f"{c} bridge", c, baseline_usd, extended)
+            report["pages"] = [pg for pg in report["pages"] if pg["coin"] != c]
+            report["pages"].append(new_page)
+            bridge_pages[c] = new_page
+            on_progress(f"  [OK] {c} re-bridged at {extended.power_th:,.1f} Th/s "
+                        f"(+{extended.power_th - current_power:,.1f}) in {extended.league} "
+                        f"-> {format_value(c, extended.monthly_usd.get(c))}")
+    else:
+        fully_reconciled = False
+
+    report["pages"].sort(key=lambda pg: pg["power_th"])
+
+    selected_with_bridge = [c for c in coins if c in bridges]
+    if selected_with_bridge:
+        winning_coin = max(selected_with_bridge, key=lambda c: bridges[c]["power_th"])
         source_page = bridge_pages[winning_coin]
     else:
         # No coin bridged — nothing rose above baseline, so the "shared target" is
         # just the baseline itself (0% change everywhere it's known).
-        baseline_usd = report["baseline_monthly_usd"]
+        fully_reconciled = True
         source_page = {
             "label": "Current power",
             "coin": None,
@@ -267,7 +374,7 @@ def run_full(
     on_progress(f"\nShared target power: {source_page['power_th']:,.1f} Th/s "
                 f"({source_page['league']}) — reusing that snapshot for every coin.")
     final_page = dict(source_page)
-    final_page["label"] = "Shared target (all bridged)"
+    final_page["label"] = "Shared target (all bridged)" if fully_reconciled else "Shared target (best effort)"
     final_page["coin"] = None
     report["pages"].append(final_page)
     report["pages"].sort(key=lambda pg: pg["power_th"])

@@ -112,12 +112,20 @@ class RollerCoinCalcClient:
         self._pw = sync_playwright().start()
         self._browser = self._pw.chromium.launch(headless=self._headless)
         page = self._browser.new_page(viewport={"width": 1600, "height": 1400})
+        self._page = page
         page.goto(CALCULATOR_URL, wait_until="networkidle")
         try:
             page.get_by_role("button", name="Close Ad").click(timeout=3000)
         except Exception:
             pass
-        page.get_by_role("button", name="USER POWER").click()
+        self._dismiss_blocking_modal()
+        try:
+            page.get_by_role("button", name="USER POWER").click(timeout=5000)
+        except PlaywrightTimeoutError:
+            # A modal could have appeared in the gap between the dismiss check above
+            # and this click — one more try after clearing it again.
+            self._dismiss_blocking_modal()
+            page.get_by_role("button", name="USER POWER").click()
         page.wait_for_timeout(300)
 
         section = page.locator("section").filter(has_text="Data Input")
@@ -125,7 +133,6 @@ class RollerCoinCalcClient:
         self._unit_select = section.locator("select")
         self._unit_select.select_option("Th")
         self._fetch_btn = section.locator("button.fetch-btn")
-        self._page = page
 
     def _dismiss_toast(self) -> None:
         try:
@@ -133,6 +140,46 @@ class RollerCoinCalcClient:
             if toast.count() > 0:
                 toast.locator("xpath=..").get_by_role("button").click(timeout=1000)
                 toast.wait_for(state="hidden", timeout=2000)
+        except Exception:
+            pass
+
+    def _dismiss_blocking_modal(self) -> None:
+        """Besides the ad, the site occasionally pops up a promo/reward modal —
+        e.g. a "you've reached a new league" reward popup, seen firing mid-search
+        when the Auto-detected league changes — that covers the page and blocks
+        every click behind it. Try the usual ways to close one; cheap no-op if
+        nothing's actually open."""
+        page = self._page
+        try:
+            overlay = page.locator(".modal-overlay").first
+            if overlay.count() == 0 or not overlay.is_visible():
+                return
+        except Exception:
+            return
+
+        for selector in [
+            ".modal-overlay button[aria-label='Close']",
+            ".modal-overlay button.close",
+            ".modal-overlay [class*='close-button']",
+            ".modal-overlay [class*='close']",
+        ]:
+            try:
+                btn = page.locator(selector).first
+                if btn.count() > 0 and btn.is_visible():
+                    btn.click(timeout=2000)
+                    overlay.wait_for(state="hidden", timeout=3000)
+                    return
+            except Exception:
+                continue
+
+        try:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(300)
+            if overlay.count() > 0 and overlay.is_visible():
+                box = overlay.bounding_box()
+                if box:
+                    page.mouse.click(box["x"] + 5, box["y"] + 5)
+                    page.wait_for_timeout(300)
         except Exception:
             pass
 
@@ -158,6 +205,7 @@ class RollerCoinCalcClient:
                 last_exc = exc
                 try:
                     self._dismiss_toast()
+                    self._dismiss_blocking_modal()
                 except Exception:
                     pass
                 self._page.wait_for_timeout(1500)
@@ -172,8 +220,11 @@ class RollerCoinCalcClient:
         )
 
         # A leftover toast from a previous query would satisfy the post-click wait
-        # immediately (race), so clear it *before* clicking, not just after.
+        # immediately (race), so clear it *before* clicking, not just after. A reward
+        # modal can also pop up mid-session (e.g. right after a league change) and
+        # block the click entirely — clear that too, before it becomes a timeout.
         self._dismiss_toast()
+        self._dismiss_blocking_modal()
 
         # Clean number string — the site's parser chokes on trailing ".000000" noise.
         power_str = f"{power_th:.6f}".rstrip("0").rstrip(".")
