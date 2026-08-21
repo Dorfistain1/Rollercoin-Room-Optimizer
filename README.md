@@ -283,21 +283,24 @@ prints into the log box as it runs.
 
 When it's done, a bar chart appears: 0% is your current earnings for every
 coin. Bars are green at/above your current earnings, red below, gray if a
-coin isn't mineable at all at that power (some game tokens stop appearing in
-higher leagues) — each labeled with the coin's new value and the +/- change
-from baseline.
+coin isn't mineable at that power at all, amber if it's confirmed to never
+recover — it drops off the calculator for good before it would have caught
+back up, so no amount of extra search would help (once a coin vanishes it
+never reappears in a higher league) — each labeled with the coin's new value
+and the +/- change from baseline.
 
 Every query the search makes already returns every coin's figures for free,
 so each bridge found along the way is kept as a **page** you can flip
 through with Prev/Next — no need to re-run the search to compare different
 power levels while you decide which coin to go for. Browsing starts at the
-first bridge found; the last page ("Shared target") is the highest of the
-individual per-coin bridge powers — the point where every selected coin is
-at/above its own baseline *individually*. A coin can still show red there
-even after finding its own bridge, if reaching some other coin's (higher)
-bridge means crossing one more league boundary of its own along the way —
-flip forward to that coin's own bridge page to see its optimistic, isolated
-result instead.
+first bridge found; the last page is the highest of the individual per-coin
+bridge powers — the point where every selected coin is at/above its own
+baseline *individually*, after the search has already tried extending
+anyone who dipped negative there (which can push the target higher and
+re-break someone else, so it keeps reconciling until everyone holds or it
+gives up). Its label reads "all bridged" only if that fully succeeded;
+otherwise "best effort" — flip forward to a still-red or amber coin's own
+bridge page to see its optimistic, isolated result instead.
 
 > The calculator site rate-limits its own Fetch button to roughly one query
 > every 9-10 seconds, and the search does the same — a run checking a few

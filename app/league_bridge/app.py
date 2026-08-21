@@ -13,18 +13,21 @@ window stays responsive; progress prints into the log box as it goes.
 When it finishes, a bar chart is drawn: 0% is your current earnings at every
 selected coin, each coin gets one column showing its % change at a given
 power point. Bars are green at/above the baseline, red below it, gray if the
-coin isn't mineable at that power at all — labeled with the coin's new
-monthly value and the +/- change from baseline.
+coin isn't mineable at that power at all, amber if it's confirmed to never
+recover (it vanishes for good before it would have caught back up — trying
+harder wouldn't help) — labeled with the coin's new monthly value and the
++/- change from baseline.
 
 Every query the search makes already returns every coin's figure for free,
 so each bridge found along the way — not just the final combined target —
 is kept as a "page" you can flip through with Prev/Next, without re-running
-anything. Browsing starts at the first bridge found; the last page ("Shared
-target") is the highest of the individual per-coin bridge powers — the point
-where every selected coin is at/above its own baseline *individually*. A
-coin can still show red there if reaching some other coin's (higher) bridge
-means crossing one more league boundary of its own along the way; flip back
-to that coin's own bridge page to see its optimistic, isolated result instead.
+anything. Browsing starts at the first bridge found; the last page is the
+highest of the individual per-coin bridge powers — the point where every
+selected coin is at/above its own baseline *individually*, after the search
+has already tried extending anyone who dipped negative there. Its label
+says "all bridged" only if that fully succeeded; otherwise "best effort",
+and any coin still red or amber there gets flipped back to for its own
+optimistic, isolated bridge page instead.
 """
 
 from __future__ import annotations
@@ -279,6 +282,11 @@ class App:
         baseline = report["baseline_monthly_usd"]
         pct = page["pct_change"]
         usd = page["monthly_usd"]
+        # Coins the search confirmed vanish for good somewhere past this power — no
+        # amount of further searching would recover them, so a plain red bar (which
+        # reads as "just hasn't caught up yet") would be misleading. Flagged with
+        # their own color + explanation instead.
+        unreconcilable = set(report.get("unreconcilable_coins") or [])
         selected = report.get("selected_coins") or list(baseline.keys())
         others = [c for c in ALL_TICKERS if c not in selected]
         ordered = list(selected) + others
@@ -300,10 +308,15 @@ class App:
         # (e.g. a game token that stops appearing in higher leagues). That's distinct from
         # "0% change" and gets its own flat gray bar rather than blending into a real result.
         heights = [pct[c] if pct.get(c) is not None else 0.0 for c in ordered]
-        colors = [
-            "#bdbdbd" if pct.get(c) is None else ("#2ecc71" if h >= 0 else "#e74c3c")
-            for c, h in zip(ordered, heights)
-        ]
+
+        def _color_for(coin: str, h: float) -> str:
+            if pct.get(coin) is None:
+                return "#bdbdbd"
+            if h < 0 and coin in unreconcilable:
+                return "#e67e22"  # amber: confirmed permanently unbridgeable, not just lagging
+            return "#2ecc71" if h >= 0 else "#e74c3c"
+
+        colors = [_color_for(c, h) for c, h in zip(ordered, heights)]
         bars = self.ax.bar(xs, heights, color=colors, width=0.45)
 
         if sep_x is not None:
@@ -345,6 +358,12 @@ class App:
                 textcoords="offset points", ha="center",
                 va="bottom" if above else "top", fontsize=9,
             )
+            if not above and coin in unreconcilable:
+                self.ax.annotate(
+                    "can't recover — vanishes\nbefore returning", (cx, h),
+                    xytext=(0, -30), textcoords="offset points", ha="center", va="top",
+                    fontsize=7, color="#e67e22", style="italic",
+                )
 
             if base_val is not None:
                 self.ax.annotate(
@@ -356,7 +375,11 @@ class App:
         top = max(heights + [0])
         bottom = min(heights + [0])
         span = (top - bottom) or 1.0
-        self.ax.set_ylim(bottom - span * 0.2, top + span * 0.2)
+        has_unreconcilable_label = any(
+            h < 0 and c in unreconcilable for c, h in zip(ordered, heights)
+        )
+        bottom_margin = 0.35 if has_unreconcilable_label else 0.2
+        self.ax.set_ylim(bottom - span * bottom_margin, top + span * 0.2)
 
         self.fig.tight_layout()
         self.canvas.draw()

@@ -110,13 +110,19 @@ def _search_single_coin(
     start_power: float,
     on_progress: Callable[[str], None],
     max_queries: int = 40,
-) -> CalcResult | None:
+) -> tuple[CalcResult | None, bool]:
     """Coarse-walk forward from start_power, then bisect, until monthly_usd[coin]
     reaches `target` again. Used by run_full's reconciliation pass: a coin's shared
     "everyone bridged" target can be higher than that coin's own first bridge (some
     other coin needed more), and crossing yet another league boundary along the way
     can drop this coin back under its baseline — this keeps pushing forward for that
-    one coin specifically until it recovers again (or gives up within max_queries)."""
+    one coin specifically until it recovers again.
+
+    Returns (result, vanished). A coin that drops off the calculator entirely never
+    reappears in a higher league, so if it goes missing before we've found a
+    qualifying power, that's treated as certain — not a reason to keep burning
+    queries hoping it comes back — and reported via the `vanished` flag rather than
+    as an ordinary "ran out of budget" failure."""
     p = start_power
     prev_p = start_power
     lo = hi = None
@@ -132,18 +138,22 @@ def _search_single_coin(
             consecutive_failures += 1
             on_progress(f"  [!] query at {p:,.1f} Th/s failed ({exc}) while extending {coin}'s search.")
             if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                return None
+                return None, False
             continue
         consecutive_failures = 0
         queries += 1
         val = cur.monthly_usd.get(coin)
-        if val is not None and val >= target:
+        if val is None:
+            on_progress(f"  [!] {coin} is no longer mineable past {cur.power_th:,.1f} Th/s "
+                        f"({cur.league}) — it won't reappear in a higher league, giving up on it.")
+            return None, True
+        if val >= target:
             lo, hi, hi_result = prev_p, cur.power_th, cur
             break
         prev_p = cur.power_th
 
     if hi_result is None:
-        return None
+        return None, False
 
     while queries < max_queries and hi - lo > hi * BRACKET_TOLERANCE:
         mid = (lo + hi) / 2
@@ -158,7 +168,7 @@ def _search_single_coin(
         else:
             lo = mid
 
-    return hi_result
+    return hi_result, False
 
 
 def run_search(
@@ -195,6 +205,7 @@ def run_search(
 
     results: dict[str, dict] = {}
     pages: list[dict] = []
+    vanished: set[str] = set()
 
     # coin -> [lo_p (known to fail), hi_p (known to pass), CalcResult at hi_p]
     brackets: dict[str, list] = {}
@@ -251,6 +262,16 @@ def run_search(
             target = targets[coin]
             val = cur.monthly_usd.get(coin)
             if val is None:
+                if coin not in brackets:
+                    # Present at baseline (guaranteed — only baseline-present coins ever
+                    # enter `pending`) but missing here, without ever having crossed its
+                    # target. A coin that drops off the table never reappears in a higher
+                    # league, so stop spending queries hunting for it instead of dragging
+                    # the loop out toward MAX_LEAGUES/MAX_QUERIES for nothing.
+                    pending.discard(coin)
+                    vanished.add(coin)
+                    on_progress(f"  [!] {coin} is no longer mineable past {cur.power_th:,.1f} Th/s "
+                                f"({cur.league}) — it won't reappear in a higher league, giving up on it.")
                 continue
             if coin in brackets:
                 lo, hi, hi_res = brackets[coin]
@@ -285,6 +306,7 @@ def run_search(
         "baseline_monthly_usd": {c: baseline.monthly_usd.get(c) for c in ALL_TICKERS},
         "bridges": results,
         "pages": pages,
+        "vanished_coins": sorted(vanished),
     }
 
 
@@ -310,6 +332,8 @@ def run_full(
     bridge_pages = {pg["coin"]: pg for pg in report["pages"] if pg["coin"] is not None}
 
     fully_reconciled = True
+    unreconcilable: set[str] = set()  # coins that can NEVER hold at the shared target — they
+    # vanish for good before they'd recover, so no amount of further searching would help.
     for round_num in range(1, MAX_RECONCILE_ROUNDS + 1):
         selected_with_bridge = [c for c in coins if c in bridges]
         if not selected_with_bridge:
@@ -317,6 +341,27 @@ def run_full(
         winning_coin = max(selected_with_bridge, key=lambda c: bridges[c]["power_th"])
         target_snapshot = bridge_pages[winning_coin]
         target_power = target_snapshot["power_th"]
+
+        # A coin can go straight from "resolved" to fully gone at the target — never
+        # showing up as merely negative at any point we checked — if it vanishes
+        # outright rather than just dipping. Its stale earlier bridge no longer means
+        # anything at the power we actually landed on, so drop it here too; the chart
+        # already renders it correctly from the live snapshot regardless.
+        vanished_at_target = [
+            c for c in selected_with_bridge
+            if c != winning_coin and target_snapshot["monthly_usd"].get(c) is None
+        ]
+        for c in vanished_at_target:
+            on_progress(f"  [!] {c} is no longer mineable at the shared target "
+                        f"({target_power:,.1f} Th/s, {target_snapshot['league']}) — "
+                        f"its earlier bridge no longer applies, dropping it.")
+            del bridges[c]
+            bridge_pages.pop(c, None)
+            report["pages"] = [pg for pg in report["pages"] if pg["coin"] != c]
+            unreconcilable.add(c)
+            fully_reconciled = False
+        if vanished_at_target:
+            continue  # selected_with_bridge/winning_coin may have changed — recompute
 
         negative = [
             c for c in selected_with_bridge
@@ -330,11 +375,23 @@ def run_full(
                     f"extending the search for {'it' if len(negative) == 1 else 'them'} "
                     f"(reconcile round {round_num}/{MAX_RECONCILE_ROUNDS})...")
         for c in negative:
-            extended = _search_single_coin(client, c, baseline_usd[c], target_power, on_progress)
+            extended, vanished = _search_single_coin(client, c, baseline_usd[c], target_power, on_progress)
             if extended is None:
-                on_progress(f"  [!] {c}: couldn't find a further recovery point — "
-                            f"leaving its earlier (now negative) bridge in place.")
-                fully_reconciled = False
+                if vanished:
+                    # Confirmed gone for good somewhere past this power — trying harder
+                    # wouldn't help, but the coin is still left negative at whatever
+                    # power we're actually displaying, so this is NOT "fully bridged".
+                    # Drop its stale earlier bridge and flag it so the chart can
+                    # explain why, instead of showing an unexplained red bar.
+                    del bridges[c]
+                    bridge_pages.pop(c, None)
+                    report["pages"] = [pg for pg in report["pages"] if pg["coin"] != c]
+                    unreconcilable.add(c)
+                    fully_reconciled = False
+                else:
+                    on_progress(f"  [!] {c}: couldn't find a further recovery point — "
+                                f"leaving its earlier (now negative) bridge in place.")
+                    fully_reconciled = False
                 continue
             bridges[c] = {
                 "power_th": extended.power_th,
@@ -360,8 +417,10 @@ def run_full(
         source_page = bridge_pages[winning_coin]
     else:
         # No coin bridged — nothing rose above baseline, so the "shared target" is
-        # just the baseline itself (0% change everywhere it's known).
-        fully_reconciled = True
+        # just the baseline itself (0% change everywhere it's known). Leave
+        # fully_reconciled as-is: if it's still True, nothing ever went wrong (no
+        # selected coin crossed anything to begin with); if something was flagged
+        # unreconcilable along the way, that should still show through.
         source_page = {
             "label": "Current power",
             "coin": None,
@@ -383,6 +442,7 @@ def run_full(
     report["target_league"] = final_page["league"]
     report["final_monthly_usd"] = final_page["monthly_usd"]
     report["pct_change"] = final_page["pct_change"]
+    report["unreconcilable_coins"] = sorted(unreconcilable)
     return report
 
 
