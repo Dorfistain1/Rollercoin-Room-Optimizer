@@ -134,6 +134,15 @@ class RollerCoinCalcClient:
         self._unit_select.select_option("Th")
         self._fetch_btn = section.locator("button.fetch-btn")
 
+        # The site's own Auto league detection has a first-fetch race: on a freshly
+        # loaded page, the very first Fetch computes its whole table (league AND
+        # monthly figures) against the default "Bronze I" state before the
+        # detection effect has run — even though the power value itself is read
+        # correctly. Every fetch after that first one is correct. Burn one
+        # disposable warm-up fetch here so every real query() lands past the race
+        # instead of silently reporting the wrong league for the baseline query.
+        self._query_once(1.0)
+
     def _dismiss_toast(self) -> None:
         try:
             toast = self._page.locator("text=updated successfully")
