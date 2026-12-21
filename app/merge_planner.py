@@ -636,7 +636,10 @@ def _run_optimizer_virtual(
         print(f"    Effective power : {current_adj:>12,.1f} Th/s")
 
     iteration = 0
+    _t0 = time.time()
     while True:
+        if not verbose and iteration == 0:
+            print("    searching for swaps (each search can take a few minutes)...", flush=True)
         result = find_best_swap(current, inv_pool, rooms, miners_db, set_groups,
                                 power_cap_adj=power_cap_adj,
                                 current_adj=current_adj,
@@ -649,6 +652,9 @@ def _run_optimizer_virtual(
             rem_names = ", ".join(m.name for m in remove)
             print(f"  Swap {iteration + 1}: remove [{rem_names}]  +{delta:,.1f} Th/s")
             print(f"           add    [{add_names}]")
+        else:
+            # Each search is slow (minutes on big rooms) — show it is alive.
+            print(f"    swap {iteration + 1}: +{delta:,.1f} Th/s  ({time.time() - _t0:,.0f}s elapsed)", flush=True)
         if extra is not None and extra.get("type") == "F":
             m_pair, m_filler = remove
             ca, cb, z = add_entries
