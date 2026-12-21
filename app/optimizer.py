@@ -561,6 +561,183 @@ def _delta_power(placed: list[Miner],
     return new_eff - eff
 
 
+class _FastEval:
+    """
+    Exact incremental replacement for the per-candidate full-room recompute
+    that _delta_power() performs.
+
+    For a fixed baseline ``placed`` it precomputes once: raw power, deduped
+    bonus, effective power, (name, rarity) occurrence counts and per-set-group
+    member counts.  For a candidate swap it then only touches the removed and
+    added miners.  The arithmetic is performed in the SAME order and with the
+    SAME operations as _delta_power() (raw: ``raw - p_rem... + p_add...``,
+    bonus: deduct a removed key only when its last copy leaves, add an
+    incoming key only if absent -- set_group_bonus summed group-by-group,
+    threshold-by-threshold), so every value is bit-identical to the
+    original, not merely close.  RULES.md semantics (bonus dedup by
+    (name, rarity); set thresholds cumulative; set_raw added AFTER the
+    multiplication; set counts NOT deduped) are therefore preserved.
+    """
+
+    def __init__(self, placed, set_groups):
+        self.raw0, self.bonus0, self.eff0 = total_power(placed, set_groups)
+        cnt: dict[tuple, int] = {}
+        for m in placed:
+            k = (m.name.lower(), m.rarity or "common")
+            cnt[k] = cnt.get(k, 0) + 1
+        self.cnt = cnt
+
+        self._thr: list[list[tuple]] = []      # per group: [(min_members, is_pct, threshold)]
+        self._members: list[set] = []
+        for sg in (set_groups or []):
+            self._members.append({n.lower() for n in sg.get("member_names", [])})
+            self._thr.append([
+                (th.get("min_members") or th.get("count", 0), th.get("type") == "pct", th)
+                for th in sg.get("thresholds", [])
+            ])
+        self._ng_cache: dict[str, tuple] = {}
+        base = [0] * len(self._members)
+        for m in placed:
+            for g in self.name_groups(m.name.lower()):
+                base[g] += 1
+        self.base_gcnt = base
+        self._set_memo: dict[tuple, tuple] = {}
+
+    def name_groups(self, name_l: str) -> tuple:
+        """Indices of the set groups whose member_names contain this (lowercased) name."""
+        r = self._ng_cache.get(name_l)
+        if r is None:
+            r = tuple(g for g, mem in enumerate(self._members) if name_l in mem)
+            self._ng_cache[name_l] = r
+        return r
+
+    def set_value(self, counts: tuple) -> tuple:
+        """(set_pct, set_raw) for given per-group member counts; same summation
+        order as set_group_bonus()."""
+        r = self._set_memo.get(counts)
+        if r is None:
+            pct = 0.0
+            raw = 0.0
+            for g, count in enumerate(counts):
+                for min_m, is_pct, th in self._thr[g]:
+                    if count >= min_m:
+                        if is_pct:
+                            pct += th["value"]
+                        else:
+                            raw += th["value"]
+            r = (pct, raw)
+            self._set_memo[counts] = r
+        return r
+
+    def removal(self, remove):
+        """Context for removing `remove` (miners currently in ``placed``)."""
+        cnt = self.cnt
+        rem: dict[tuple, int] = {}
+        keys = []
+        for m in remove:
+            k = (m.name.lower(), m.rarity or "common")
+            keys.append(k)
+            rem[k] = rem.get(k, 0) + 1
+        r_raw = self.raw0
+        r_bonus = self.bonus0
+        deducted: set = set()
+        for m, k in zip(remove, keys):
+            r_raw -= m.power_th
+            # Bonus disappears only if this (name, rarity) pair has no copies left
+            if cnt[k] - rem[k] == 0 and k not in deducted:
+                r_bonus -= m.bonus_pct
+                deducted.add(k)
+        gc = list(self.base_gcnt)
+        for m in remove:
+            for g in self.name_groups(m.name.lower()):
+                gc[g] -= 1
+        spct, sraw = self.set_value(tuple(gc))
+        return (r_raw, r_bonus, rem, gc, spct, sraw)
+
+    def eval1(self, ctx, ci):
+        """New effective power after removing ctx and adding ONE candidate."""
+        r_raw, r_bonus, rem, gc, spct, sraw = ctx
+        k = ci[1]
+        nr = r_raw + ci[2]
+        if self.cnt.get(k, 0) - rem.get(k, 0) > 0:
+            nb = r_bonus
+        else:
+            nb = r_bonus + ci[3]
+        g = ci[5]
+        if g:
+            c = list(gc)
+            for x in g:
+                c[x] += 1
+            spct, sraw = self.set_value(tuple(c))
+        return nr * (1.0 + (nb + spct) / 100.0) + sraw
+
+    def scan_pairs(self, ctx, info, keys, mode, pair_keys, best_delta, cap_on,
+                   current_adj, set_bonus_pct, power_cap_adj, removed_power):
+        """
+        Scan every unordered 1-cell pair (i <= j) in list order, exactly like
+        the original Type B (mode "B") / Type D (mode "D") nested loops.
+        Returns (new_best_delta, entry1, entry2) for the LAST strict
+        improvement over best_delta, or None if nothing improved.
+        """
+        r_raw, r_bonus, rem, gc, spct0, sraw0 = ctx
+        cnt = self.cnt
+        eff0 = self.eff0
+        set_value = self.set_value
+        n = len(info)
+        pres = [(cnt.get(k, 0) - rem.get(k, 0)) > 0 for k in keys]
+        is_B = mode == "B"
+        bd = best_delta
+        found = None
+        for i in range(n):
+            t1 = info[i]
+            if is_B and t1[6]["count"] < 1:
+                continue
+            k1 = t1[1]
+            g1 = t1[5]
+            nr1 = r_raw + t1[2]
+            nb1 = r_bonus if pres[i] else r_bonus + t1[3]
+            p1 = t1[2]
+            e1count2 = t1[6]["count"] >= 2
+            for j in range(i, n):
+                t2 = info[j]
+                if j == i:
+                    if not e1count2:
+                        continue                      # c2 is c1 and count < 2
+                    if pair_keys is not None and {k1} == pair_keys:
+                        continue
+                    nb = nb1                          # same (name, rarity): bonus counted once
+                else:
+                    k2 = t2[1]
+                    if pair_keys is not None and k1 in pair_keys and k2 in pair_keys \
+                            and {k1, k2} == pair_keys:
+                        continue
+                    if k2 == k1 or pres[j]:
+                        nb = nb1
+                    else:
+                        nb = nb1 + t2[3]
+                nr = nr1 + t2[2]
+                g2 = t2[5]
+                if g1 or g2:
+                    c = list(gc)
+                    for x in g1:
+                        c[x] += 1
+                    for x in g2:
+                        c[x] += 1
+                    spct, sraw = set_value(tuple(c))
+                else:
+                    spct = spct0
+                    sraw = sraw0
+                delta = (nr * (1.0 + (nb + spct) / 100.0) + sraw) - eff0
+                if delta > bd:
+                    if cap_on:
+                        _draw = p1 + t2[2] - removed_power
+                        if current_adj + delta + _draw * set_bonus_pct / 100.0 > power_cap_adj:
+                            continue
+                    bd = delta
+                    found = (bd, t1[6], t2[6])
+        return found
+
+
 # ---------------------------------------------------------------------------
 # Greedy optimiser
 # ---------------------------------------------------------------------------
@@ -607,6 +784,19 @@ def find_best_swap(placed: list[Miner],
     current_adj:   the current adjusted effective power (used with power_cap_adj).
     set_bonus_pct: manual set-bonus offset % applied to adjusted power.
     """
+    # ------------------------------------------------------------------
+    # Fast, EXACT evaluation machinery (see _FastEval).  Every candidate
+    # delta below is bit-for-bit what _delta_power() would return for the
+    # same arguments; only the O(len(placed)) re-scan per candidate is gone.
+    # Candidate iteration order, the strict ``delta > best_delta`` rule and
+    # the cap test expressions are unchanged, so the winning swap (and tie
+    # breaking) is identical to the original brute-force implementation.
+    # ------------------------------------------------------------------
+    fe = _FastEval(placed, set_groups)
+    eff0 = fe.eff0
+    cnt0 = fe.cnt
+    cap_on = power_cap_adj is not None
+
     best_delta = 0.0
     best_remove: list[Miner] = []
     best_add: list[dict] = []   # list of inv_pool entries to take
@@ -628,11 +818,39 @@ def find_best_swap(placed: list[Miner],
     for lst in inv_by_cells.values():
         lst.sort(key=lambda e: e["power_th"], reverse=True)
 
+    # Per-candidate precomputed tuples (same order as the sorted lists):
+    #   (name, key, power, bonus, rarity, set-group tuple, entry)
+    # key == (name.lower(), rarity) is exactly the dedup key _delta_power uses
+    # for incoming miners.
+    cinfo: dict[int, list[tuple]] = {}
+    ckeys: dict[int, list[tuple]] = {}
+    for c, lst in inv_by_cells.items():
+        infos = []
+        for e in lst:
+            nl = e["name"].lower()
+            infos.append((e["name"], (nl, e["rarity"]), e["power_th"],
+                          e["bonus_pct"], e["rarity"], fe.name_groups(nl), e))
+        cinfo[c] = infos
+        ckeys[c] = [t[1] for t in infos]
+    one_info = cinfo[1]
+    two_info = cinfo[2]
+
     # Iterate over every placed miner as a potential swap target
     evaluated: set[tuple] = set()  # avoid re-evaluating same slot twice
 
+    # Exact-duplicate skipping.  Two slots whose removal "signature" is
+    # identical (same ordered removed miners by name/rarity/power/bonus) yield
+    # the very same ordered sequence of float deltas and cap decisions for a
+    # given swap type (delta is a pure function of the signature + candidate).
+    # The best-swap update uses a strict ``>``, so the later duplicate can
+    # never replace the earlier one -> skipping it cannot change the result.
+    seen_sig: set[tuple] = set()
+
     # Type F candidate collection: (slot_key, placed_miner, c_best, single1_delta)
     f_candidates: list[tuple[tuple, "Miner", dict, float]] = []
+
+    def _msig(m):
+        return (m.name.lower(), m.rarity or "common", m.power_th, m.bonus_pct)
 
     for m in placed:
         slot_key = (m.room_idx, m.rack_idx, m.slot_idx)
@@ -652,57 +870,35 @@ def find_best_swap(placed: list[Miner],
             if placed_miner.locked:
                 continue  # 2-cell locked — skip entirely
 
-            # Type A: replace with a 2-cell inventory miner
-            for cand in inv_by_cells[2]:
-                if (cand["name"].lower() == placed_miner.name.lower() and
-                        cand["rarity"] == (placed_miner.rarity or "common")):
-                    continue   # exact same (name, rarity) — no benefit
-                delta = _delta_power(
-                    placed,
-                    [placed_miner],
-                    [cand["name"]],
-                    [cand["power_th"]],
-                    [cand["bonus_pct"]],
-                    [cand["rarity"]],
-                    set_groups=set_groups,
-                )
-                if power_cap_adj is not None:
-                    _draw = cand["power_th"] - placed_miner.power_th
-                    if current_adj + delta + _draw * set_bonus_pct / 100.0 > power_cap_adj:
-                        continue
-                if delta > best_delta:
-                    best_delta = delta
-                    best_remove = [placed_miner]
-                    best_add = [cand]
+            ctx = fe.removal([placed_miner])
+            sig = ("AB", _msig(placed_miner))
+            if sig not in seen_sig:
+                seen_sig.add(sig)
+                pm_key = (placed_miner.name.lower(), placed_miner.rarity or "common")
+                pm_power = placed_miner.power_th
 
-            # Type B: replace with two 1-cell inventory miners
-            one_cell = inv_by_cells[1]
-            for i, c1 in enumerate(one_cell):
-                if c1["count"] < 1:
-                    continue
-                for c2 in one_cell[i:]:  # c2 can equal c1 if count ≥ 2
-                    if c2 is c1 and c1["count"] < 2:
-                        continue
-                    delta = _delta_power(
-                        placed,
-                        [placed_miner],
-                        [c1["name"], c2["name"]],
-                        [c1["power_th"], c2["power_th"]],
-                        [c1["bonus_pct"], c2["bonus_pct"]],
-                        [c1["rarity"], c2["rarity"]],
-                        set_groups=set_groups,
-                    )
-                    if power_cap_adj is not None:
-                        _draw = c1["power_th"] + c2["power_th"] - placed_miner.power_th
+                # Type A: replace with a 2-cell inventory miner
+                for ci in two_info:
+                    if ci[1] == pm_key:
+                        continue   # exact same (name, rarity) — no benefit
+                    delta = fe.eval1(ctx, ci) - eff0
+                    if cap_on:
+                        _draw = ci[2] - pm_power
                         if current_adj + delta + _draw * set_bonus_pct / 100.0 > power_cap_adj:
                             continue
                     if delta > best_delta:
                         best_delta = delta
                         best_remove = [placed_miner]
-                        best_add = [c1, c2]
-                    # Since lists are sorted by power desc, if c1+c2 doesn't
-                    # improve we can skip c2 candidates with even lower power.
-                    # (Approximate prune — safe to leave out for correctness.)
+                        best_add = [ci[6]]
+
+                # Type B: replace with two 1-cell inventory miners
+                found = fe.scan_pairs(ctx, one_info, ckeys[1], "B", None, best_delta,
+                                      cap_on, current_adj, set_bonus_pct,
+                                      power_cap_adj, pm_power)
+                if found is not None:
+                    best_delta, c1, c2 = found
+                    best_remove = [placed_miner]
+                    best_add = [c1, c2]
 
             # Type F candidate scan: would a top 1-cell inventory candidate,
             # placed ALONE on this slot, beat any Type A/B swap considered
@@ -710,18 +906,10 @@ def find_best_swap(placed: list[Miner],
             # heuristic to find promising (slot, candidate) pairs for the
             # post-loop combo search. Check top-2 (not just top-1) so the
             # combo search has variety when the best candidate has count==1.
-            for c_best in inv_by_cells[1][:2]:
-                single1_delta = _delta_power(
-                    placed,
-                    [placed_miner],
-                    [c_best["name"]],
-                    [c_best["power_th"]],
-                    [c_best["bonus_pct"]],
-                    [c_best["rarity"]],
-                    set_groups=set_groups,
-                )
+            for ci in one_info[:2]:
+                single1_delta = fe.eval1(ctx, ci) - eff0
                 if single1_delta > 0:
-                    f_candidates.append((slot_key, placed_miner, c_best, single1_delta))
+                    f_candidates.append((slot_key, placed_miner, ci[6], single1_delta))
 
         else:
             # ── Slot holds two 1-cell miners (or a lone 1-cell) ──────────
@@ -730,84 +918,59 @@ def find_best_swap(placed: list[Miner],
             if len(pair) == 2:
                 # Only allow replacing the full pair if neither is locked
                 if not any(sm.locked for sm in pair):
-                    # Type C: replace pair with a 2-cell inventory miner
-                    for cand in inv_by_cells[2]:
-                        if any(cand["name"].lower() == sm.name.lower() and
-                               cand["rarity"] == (sm.rarity or "common")
-                               for sm in pair):
-                            continue
-                        delta = _delta_power(
-                            placed,
-                            pair,
-                            [cand["name"]],
-                            [cand["power_th"]],
-                            [cand["bonus_pct"]],
-                            [cand["rarity"]],
-                            set_groups=set_groups,
-                        )
-                        if power_cap_adj is not None:
-                            _draw = cand["power_th"] - sum(sm.power_th for sm in pair)
-                            if current_adj + delta + _draw * set_bonus_pct / 100.0 > power_cap_adj:
-                                continue
-                        if delta > best_delta:
-                            best_delta = delta
-                            best_remove = list(pair)
-                            best_add = [cand]
+                    ctx = fe.removal(pair)
+                    sig = ("CD", tuple(_msig(sm) for sm in pair))
+                    if sig not in seen_sig:
+                        seen_sig.add(sig)
+                        pair_keys = {(sm.name.lower(), sm.rarity or "common") for sm in pair}
+                        pair_power = sum(sm.power_th for sm in pair)
 
-                    # Type D: replace pair with two better 1-cell inventory miners
-                    one_cell = inv_by_cells[1]
-                    pair_keys = {(sm.name.lower(), sm.rarity or "common") for sm in pair}
-                    for i, c1 in enumerate(one_cell):
-                        for c2 in one_cell[i:]:
-                            if {(c1["name"].lower(), c1["rarity"]),
-                                    (c2["name"].lower(), c2["rarity"])} == pair_keys:
+                        # Type C: replace pair with a 2-cell inventory miner
+                        for ci in two_info:
+                            if ci[1] in pair_keys:
                                 continue
-                            if c2 is c1 and c1["count"] < 2:
-                                continue
-                            delta = _delta_power(
-                                placed,
-                                pair,
-                                [c1["name"], c2["name"]],
-                                [c1["power_th"], c2["power_th"]],
-                                [c1["bonus_pct"], c2["bonus_pct"]],
-                                [c1["rarity"], c2["rarity"]],
-                                set_groups=set_groups,
-                            )
-                            if power_cap_adj is not None:
-                                _draw = (c1["power_th"] + c2["power_th"]
-                                         - sum(sm.power_th for sm in pair))
+                            delta = fe.eval1(ctx, ci) - eff0
+                            if cap_on:
+                                _draw = ci[2] - pair_power
                                 if current_adj + delta + _draw * set_bonus_pct / 100.0 > power_cap_adj:
                                     continue
                             if delta > best_delta:
                                 best_delta = delta
                                 best_remove = list(pair)
-                                best_add = [c1, c2]
+                                best_add = [ci[6]]
+
+                        # Type D: replace pair with two better 1-cell inventory miners
+                        found = fe.scan_pairs(ctx, one_info, ckeys[1], "D", pair_keys,
+                                              best_delta, cap_on, current_adj,
+                                              set_bonus_pct, power_cap_adj, pair_power)
+                        if found is not None:
+                            best_delta, c1, c2 = found
+                            best_remove = list(pair)
+                            best_add = [c1, c2]
 
             # Type E: swap one individual 1-cell miner (skip if locked)
             for target in pair:
                 if target.locked:
                     continue
-                for cand in inv_by_cells[1]:
-                    if (cand["name"].lower() == target.name.lower() and
-                            cand["rarity"] == (target.rarity or "common")):
+                sig = ("E", _msig(target))
+                if sig in seen_sig:
+                    continue
+                seen_sig.add(sig)
+                ctx = fe.removal([target])
+                t_key = (target.name.lower(), target.rarity or "common")
+                t_power = target.power_th
+                for ci in one_info:
+                    if ci[1] == t_key:
                         continue
-                    delta = _delta_power(
-                        placed,
-                        [target],
-                        [cand["name"]],
-                        [cand["power_th"]],
-                        [cand["bonus_pct"]],
-                        [cand["rarity"]],
-                        set_groups=set_groups,
-                    )
-                    if power_cap_adj is not None:
-                        _draw = cand["power_th"] - target.power_th
+                    delta = fe.eval1(ctx, ci) - eff0
+                    if cap_on:
+                        _draw = ci[2] - t_power
                         if current_adj + delta + _draw * set_bonus_pct / 100.0 > power_cap_adj:
                             continue
                     if delta > best_delta:
                         best_delta = delta
                         best_remove = [target]
-                        best_add = [cand]
+                        best_add = [ci[6]]
 
     # ── Type F: cross-slot 1-cell-pair consolidation ─────────────────────
     # If two DIFFERENT unlocked 2-cell slots each have a standout "lone
