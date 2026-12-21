@@ -55,7 +55,9 @@ from optimizer import (
     load_set_groups,
     miner_cells,
     miner_stats,
+    parse_ph_number,
     prompt_ph,
+    prompt_reported_ph,
     save_set_bonus,
     set_group_bonus,
     total_power,
@@ -350,7 +352,7 @@ def determine_efficiency_threshold(
         threshold = recommended * PH
     else:
         try:
-            threshold = float(raw) * PH
+            threshold = (parse_ph_number(raw) or recommended) * PH
         except ValueError:
             print("  [!] Invalid — using recommended.")
             threshold = recommended * PH
@@ -1007,7 +1009,7 @@ def run_merge_planning(
         print(f"\n  Since {'--max' if use_max else '--add'} was requested, enter the CURRENT "
               "effective power shown in-game (Ph/s).")
         print(f"  (Calculated: {fmt_ph(current_power_adj)})")
-        reported_eff = prompt_ph("Reported effective")
+        reported_eff = prompt_reported_ph(current_power_adj)
         if reported_eff is not None:
             external_offset = reported_eff - current_power_adj
             if abs(external_offset) > 0.01:

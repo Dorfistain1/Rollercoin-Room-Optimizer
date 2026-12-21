@@ -337,7 +337,7 @@ def main() -> None:
                         help="Cap optimised power at a user-specified league boundary.")
     parser.add_argument("--min", dest="use_min", action="store_true",
                         help="Only show output if the target minimum power can be reached.")
-    parser.add_argument("--add", dest="add_delta", type=float, default=None,
+    parser.add_argument("--add", dest="add_delta", type=lambda v: __import__("optimizer").parse_ph_number(v), default=None,
                         metavar="PH",
                         help="Add up to this much power (Ph/s) via swaps. The optimizer "
                              "figures out your current power itself and targets "

@@ -35,6 +35,7 @@ search with several coins/leagues to cross can take a few minutes.
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Callable
@@ -57,13 +58,26 @@ MAX_CONSECUTIVE_FAILURES = 3  # give up (gracefully, keeping whatever was alread
 MAX_RECONCILE_ROUNDS = 6  # safety cap for the "shared target keeps pushing a coin negative again" loop in run_full
 
 
+def _parse_ph_number(raw: str) -> float | None:
+    """Parse a typed Ph/s number; '91,592' = thousands, '91,5' = decimal. (Mirror of optimizer.parse_ph_number.)"""
+    raw = raw.strip().lower().replace(" ", "").replace("_", "").replace("'", "")
+    raw = raw.removesuffix("ph/s").removesuffix("ph").rstrip("p")
+    if not raw:
+        return None
+    if "," in raw and "." in raw:
+        dec = "," if raw.rfind(",") > raw.rfind(".") else "."
+        raw = raw.replace("." if dec == "," else ",", "").replace(dec, ".")
+    elif "," in raw:
+        raw = raw.replace(",", "") if re.fullmatch(r"\d{1,3}(,\d{3})+", raw) else raw.replace(",", ".")
+    return float(raw)
+
+
 def _prompt_power() -> float:
     print("Enter your CURRENT power in Ph/s (the 'adjusted effective power' the optimizer prints, divided by 1000).")
     while True:
-        raw = input("  Power (Ph/s) > ").strip().replace(",", ".").replace(" ", "").lower()
-        raw = raw.removesuffix("ph/s").removesuffix("ph").rstrip("p")
+        raw = input("  Power (Ph/s) > ")
         try:
-            val = float(raw) * 1000.0   # Ph/s -> Th/s (internal unit)
+            val = (_parse_ph_number(raw) or 0.0) * 1000.0   # Ph/s -> Th/s (internal unit)
             if val > 0:
                 return val
         except ValueError:

@@ -211,17 +211,56 @@ def fmt_ph(th: float) -> str:
     return f"{th / PH:,.3f} Ph/s"
 
 
-def prompt_ph(label: str) -> float | None:
-    """Ask for a power value in Ph/s. Returns Th/s, or None if blank/invalid."""
-    raw = input(f"  {label} (Ph/s) > ").strip().replace(",", ".").replace(" ", "")
-    raw = raw.lower().removesuffix("ph/s").removesuffix("ph").rstrip("p")
+def parse_ph_number(raw: str) -> float | None:
+    """
+    Parse a user-typed Ph/s number. Accepts '91592', '91,592', '91,592.5',
+    '91.592,5', '91.5' and '91,5'. A lone comma followed by exactly three digits
+    ('91,592') is a thousands separator, since values are shown that way.
+    Returns the number as typed (Ph/s), None if blank. Raises ValueError if junk.
+    """
+    raw = raw.strip().lower().replace(" ", "").replace("_", "").replace("'", "")
+    raw = raw.removesuffix("ph/s").removesuffix("ph").rstrip("p")
     if not raw:
         return None
+    if "," in raw and "." in raw:
+        dec = "," if raw.rfind(",") > raw.rfind(".") else "."
+        thou = "." if dec == "," else ","
+        raw = raw.replace(thou, "").replace(dec, ".")
+    elif "," in raw:
+        if re.fullmatch(r"\d{1,3}(,\d{3})+", raw):
+            raw = raw.replace(",", "")
+        else:
+            raw = raw.replace(",", ".")
+    return float(raw)
+
+
+def prompt_ph(label: str) -> float | None:
+    """Ask for a power value in Ph/s. Returns Th/s, or None if blank/invalid."""
+    raw = input(f"  {label} (Ph/s) > ")
     try:
-        return float(raw) * PH
+        ph = parse_ph_number(raw)
     except ValueError:
         print(f"  [!] Invalid number — {label} ignored.")
         return None
+    if ph is None:
+        return None
+    print(f"    -> {ph:,.3f} Ph/s")
+    return ph * PH
+
+
+def prompt_reported_ph(calc_th: float) -> float | None:
+    """Ask for the in-game effective power; re-ask if it is far from the calculated value."""
+    while True:
+        val = prompt_ph("Reported effective")
+        if val is None:
+            return None
+        if calc_th > 0 and abs(val - calc_th) / calc_th > 0.10:
+            print(f"  [!] That is {abs(val - calc_th) / calc_th:.0%} away from the calculated "
+                  f"{fmt_ph(calc_th)} — likely a typo.")
+            if input("  Use it anyway? [y/N] > ").strip().lower() != "y":
+                print("  Re-enter (blank = ignore):")
+                continue
+        return val
 
 
 # ---------------------------------------------------------------------------
@@ -1110,7 +1149,7 @@ def main(dry_run: bool = False, use_max: bool = False, use_min: bool = False,
         print(f"  Since {_reason} was requested, enter the CURRENT effective power shown in-game (Ph/s).")
         print("  This may include temporary/extra sources (rack power, games).")
         print(f"  (Calculated: {fmt_ph(adj0)})")
-        reported_eff = prompt_ph("Reported effective")
+        reported_eff = prompt_reported_ph(adj0)
         if reported_eff is not None:
             external_offset = reported_eff - adj0
             if abs(external_offset) > 0.01:
@@ -1296,7 +1335,7 @@ if __name__ == "__main__":
     if "--add" in sys.argv:
         _idx = sys.argv.index("--add")
         try:
-            _add_delta = float(sys.argv[_idx + 1].replace(",", ".")) * PH
+            _add_delta = parse_ph_number(sys.argv[_idx + 1]) * PH
         except (IndexError, ValueError):
             print("  [!] --add requires a numeric Ph/s value — ignoring.")
     main(dry_run=dry, use_max="--max" in sys.argv, use_min="--min" in sys.argv,
