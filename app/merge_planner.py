@@ -41,18 +41,21 @@ from optimizer import (
     Miner,
     _delta_power,
     _norm_name,
+    PH,
     _prompt_set_bonus,
     apply_swap,
     build_inventory_pool,
     build_state,
     compute_swaps,
     find_best_swap,
+    fmt_ph,
     load_locked,
     load_miners_data,
     load_set_bonus,
     load_set_groups,
     miner_cells,
     miner_stats,
+    prompt_ph,
     save_set_bonus,
     set_group_bonus,
     total_power,
@@ -338,21 +341,21 @@ def determine_efficiency_threshold(
     p25    = efficiencies[max(0, len(efficiencies) // 4)]
     p75    = efficiencies[min(len(efficiencies) - 1, 3 * len(efficiencies) // 4)]
 
-    print(f"\n  Merge efficiency range : {efficiencies[0]:>12,.1f}  –  {efficiencies[-1]:>12,.1f}  Th/s per RLT")
-    print(f"  25th pct / median / 75th: {p25:>10,.1f}  /  {median:>10,.1f}  /  {p75:>10,.1f}")
+    print(f"\n  Merge efficiency range : {efficiencies[0] / PH:>10,.3f}  –  {efficiencies[-1] / PH:>10,.3f}  Ph/s per RLT")
+    print(f"  25th pct / median / 75th: {p25 / PH:>8,.3f}  /  {median / PH:>8,.3f}  /  {p75 / PH:>8,.3f}")
 
-    recommended = round(max(0.0, p25), 1)
-    raw = input(f"\n  Min efficiency threshold (Th/s per RLT)  [recommended: {recommended:,.1f}] > ").strip().replace(",", ".")
+    recommended = round(max(0.0, p25) / PH, 3)   # shown/entered in Ph/s per RLT
+    raw = input(f"\n  Min efficiency threshold (Ph/s per RLT)  [recommended: {recommended:,.3f}] > ").strip().replace(",", ".")
     if not raw:
-        threshold = recommended
+        threshold = recommended * PH
     else:
         try:
-            threshold = float(raw)
+            threshold = float(raw) * PH
         except ValueError:
             print("  [!] Invalid — using recommended.")
-            threshold = recommended
+            threshold = recommended * PH
 
-    print(f"  Threshold set: {threshold:,.1f} Th/s per RLT\n")
+    print(f"  Threshold set: {threshold / PH:,.3f} Ph/s per RLT\n")
     return threshold
 
 
@@ -373,6 +376,7 @@ def select_merges(
     initial_inv_pool: dict,
     miners_db: dict,
     set_groups: list,
+    max_steps: int | None = None,
 ) -> tuple[list, list, dict, dict]:
     """
     Greedily select merges that:
@@ -389,6 +393,8 @@ def select_merges(
     remaining_rlt = float("inf") if rlt_budget < 0 else rlt_budget
     remaining_parts = dict(owned_parts)
     merged_positions: dict[tuple, dict] = {}
+    if max_steps is not None:
+        max_steps = max(0, max_steps)
 
     # Virtual state
     virtual_placed  = list(initial_placed)
@@ -407,6 +413,8 @@ def select_merges(
     chain_produced: dict[tuple, int] = {}  # (name_lower, rarity): step_number
 
     while True:
+        if max_steps is not None and len(steps) >= max_steps:
+            break
         best: dict | None = None
         best_eff = efficiency_threshold  # strictly above threshold
 
@@ -601,6 +609,8 @@ def _run_optimizer_virtual(
     set_groups: list,
     locked_set: set,
     set_bonus_pct: float = 0.0,
+    power_cap_adj: float | None = None,
+    verbose: bool = True,
 ) -> tuple[list, list, float, list[tuple[tuple[int, int, int], float]]]:
     """
     Run the greedy optimizer loop on the virtual post-merge state.
@@ -621,21 +631,24 @@ def _run_optimizer_virtual(
     adj_pct = bonus0 + set_pct_0 + set_bonus_pct
     current_adj = raw0 * (1.0 + adj_pct / 100.0) + set_raw_0
 
-    print(f"\n  Virtual post-merge state (after merges, before new placements):")
-    print(f"    Effective power : {current_adj:>12,.1f} Th/s")
-    print(f"    (lower than actual room — merged miners not yet replaced)")
+    if verbose:
+        print(f"\n  Starting state for placement:")
+        print(f"    Effective power : {current_adj:>12,.1f} Th/s")
 
     iteration = 0
     while True:
         result = find_best_swap(current, inv_pool, rooms, miners_db, set_groups,
+                                power_cap_adj=power_cap_adj,
+                                current_adj=current_adj,
                                 set_bonus_pct=set_bonus_pct)
         if result is None:
             break
         delta, remove, add_entries, extra = result
-        add_names = ", ".join(e["name"] for e in add_entries)
-        rem_names = ", ".join(m.name for m in remove)
-        print(f"  Swap {iteration + 1}: remove [{rem_names}]  +{delta:,.1f} Th/s")
-        print(f"           add    [{add_names}]")
+        if verbose:
+            add_names = ", ".join(e["name"] for e in add_entries)
+            rem_names = ", ".join(m.name for m in remove)
+            print(f"  Swap {iteration + 1}: remove [{rem_names}]  +{delta:,.1f} Th/s")
+            print(f"           add    [{add_names}]")
         if extra is not None and extra.get("type") == "F":
             m_pair, m_filler = remove
             ca, cb, z = add_entries
@@ -662,8 +675,8 @@ def _run_optimizer_virtual(
         current_adj = _r * (1.0 + (_b + _sp + set_bonus_pct) / 100.0) + _sr
         iteration += 1
 
-    if iteration == 0:
-        print("  Virtual room is already optimal.")
+    if iteration == 0 and verbose:
+        print("  No placement swaps found.")
 
     return original_placed, current, set_bonus_pct, applied_steps
 
@@ -718,7 +731,7 @@ def print_merge_plan(
             )
             print(f"  Parts used : {parts_list}")
     else:
-        print("\n  No merges selected (budget / parts / efficiency constraints).")
+        print("\n  No merges needed or selected.")
 
     if swaps:
         print(f"\n  PLACEMENTS (after merges):\n")
@@ -928,6 +941,10 @@ def render_merge_steps(merge_steps: list, miners_db: dict) -> None:
 
 # ── Main entry point ───────────────────────────────────────────────────────────
 
+# A --max/--add cap is rarely hit exactly; within this fraction counts as reached.
+_CAP_TOLERANCE = 0.001
+
+
 def run_merge_planning(
     html_dir: Path,
     rooms: list[dict],
@@ -936,6 +953,9 @@ def run_merge_planning(
     rlt_budget: float,
     set_groups: list | None = None,
     locked_set: set | None = None,
+    use_max: bool = False,
+    use_min: bool = False,
+    add_delta: float | None = None,
 ) -> dict | None:
     """
     Full merge planning pipeline. Returns a result dict with merge steps and
@@ -952,60 +972,17 @@ def run_merge_planning(
     set_groups  = set_groups  or []
     locked_set  = locked_set  or set()
 
-    # ── Phase 0: parse parts ──────────────────────────────────────────────────
-    print("\n=== Merge Phase 0: parsing parts inventory ===")
-    owned_parts = parse_parts_html(html_dir)
-    if owned_parts is None:
-        print("  [!] No parts.html found in html_page/")
-        print("  [!] To enable merge planning, save rollercoin.com/storage as 'parts.html' in html_page/")
-        print("  Merge planning skipped — running normal optimizer.\n")
-        return None
+    placed_real = build_state(rooms, miners_db, locked_set)
+    inv_pool    = build_inventory_pool(inv_list, miners_db)
 
-    print("  Owned parts:")
-    for (ptype, level), qty in sorted(owned_parts.items()):
-        print(f"    {ptype.capitalize()} L{level} ({RARITIES[level - 1]}): {qty:,}")
-
-    # ── Phase 1: build pool + fetch costs ────────────────────────────────────
-    print("\n=== Merge Phase 1: building candidate pool ===")
-    inv_pool = build_inventory_pool(inv_list, miners_db)
-    merge_pool = build_merge_pool(rooms, inv_pool)
-    print(f"  {len(merge_pool)} unique (miner, rarity) pair(s) with 2+ copies")
-
-    if not merge_pool:
-        print("  No merge candidates found.")
-        return None
-
-    candidate_names = list({k[0] for k in merge_pool.keys()})
-    print(f"\n=== Merge Phase 2: fetching merge costs ===")
-    merge_costs = load_merge_costs(candidate_names, miners_db)
-
-    # ── Phase 3: efficiency threshold ────────────────────────────────────────
-    print("\n=== Merge Phase 3: efficiency threshold ===")
-    threshold = determine_efficiency_threshold(merge_pool, merge_costs, miners_db)
-
-    # ── Phase 4: select merges ────────────────────────────────────────────────
-    print("=== Merge Phase 4: selecting merges ===")
-    placed = build_state(rooms, miners_db, locked_set)
-    merge_steps, virtual_placed, virtual_inv, merged_positions = select_merges(
-        merge_pool, merge_costs, owned_parts, rlt_budget,
-        threshold, placed, inv_pool, miners_db, set_groups,
-    )
-    print(f"  Selected {len(merge_steps)} merge(s)")
-
-    # ── Phase 5: optimizer on virtual state ──────────────────────────────────
-    print("\n=== Merge Phase 5: optimizer on post-merge state ===")
-
-    # Calibrate set-bonus offset against the REAL (pre-merge) placed state so
-    # that [empty] placeholder miners don't distort the bonus baseline.
-    # The saved value is then used as-is inside _run_optimizer_virtual.
-    _real_placed = build_state(rooms, miners_db, locked_set)
-    _real_raw, _real_bonus, _ = total_power(_real_placed, set_groups)
+    # ── Baseline + set-bonus calibration (REAL room, before any merge) ───────
+    _real_raw, _real_bonus, _ = total_power(placed_real, set_groups)
     _real_set_pct, _real_set_raw = (
-        set_group_bonus([m.name.lower() for m in _real_placed], set_groups)
+        set_group_bonus([m.name.lower() for m in placed_real], set_groups)
         if set_groups else (0.0, 0.0)
     )
     _pre_eff = _real_raw * (1.0 + (_real_bonus + _real_set_pct) / 100.0) + _real_set_raw
-    print(f"\n  Current room (pre-merge baseline):")
+    print(f"\n  Current room baseline:")
     print(f"    Raw power      : {_real_raw:>12,.1f} Th/s")
     print(f"    Effective power: {_pre_eff:>12,.1f} Th/s")
     set_bonus = _prompt_set_bonus(_real_raw, _real_bonus + _real_set_pct, load_set_bonus())
@@ -1014,11 +991,158 @@ def run_merge_planning(
     )
     print(f"    Adjusted power : {current_power_adj:>12,.1f} Th/s")
 
-    inv_pool_copy = deepcopy(virtual_inv)
-    original_virtual, final_placed, set_bonus, applied_steps = _run_optimizer_virtual(
-        virtual_placed, inv_pool_copy, rooms, miners_db, set_groups, locked_set,
-        set_bonus_pct=set_bonus,
-    )
+    # ── --max / --min / --add targets (same semantics as optimizer.main) ─────
+    external_offset = 0.0
+    reported_eff: float | None = None
+    power_cap: float | None = None
+    power_floor: float | None = None
+
+    if use_max or add_delta is not None:
+        print(f"\n  Since {'--max' if use_max else '--add'} was requested, enter the CURRENT "
+              "effective power shown in-game (Ph/s).")
+        print(f"  (Calculated: {fmt_ph(current_power_adj)})")
+        reported_eff = prompt_ph("Reported effective")
+        if reported_eff is not None:
+            external_offset = reported_eff - current_power_adj
+            if abs(external_offset) > 0.01:
+                print(f"  Note: reported differs from calculated by {external_offset / PH:+,.3f} Ph/s "
+                      "(treated as fixed external offset).")
+    if use_min:
+        print("\n  Enter the MINIMUM power you need to reach (Ph/s).")
+        power_floor = prompt_ph("Min")
+    if add_delta is not None:
+        base = reported_eff if reported_eff is not None else current_power_adj
+        power_cap = base + add_delta
+        print(f"  --add {fmt_ph(add_delta)} — target capped at {fmt_ph(power_cap)}.")
+    elif use_max:
+        print("\n  Enter the MAXIMUM power you want to achieve (Ph/s).")
+        power_cap = prompt_ph("Max")
+
+    power_cap_adj = None if power_cap is None else power_cap - external_offset
+    if power_floor is not None and power_cap is not None and power_floor > power_cap:
+        print(f"\n  [!] --min ({fmt_ph(power_floor)}) is greater than the cap ({fmt_ph(power_cap)}) — aborting.")
+        return {"aborted": True}
+    if power_cap_adj is not None:
+        print(f"  Optimizer cap target: {fmt_ph(power_cap_adj)}")
+        if current_power_adj > power_cap_adj:
+            print("  [!] Current power already exceeds the cap — nothing to do within it.")
+            return {"aborted": True}
+
+    # ── Helpers ───────────────────────────────────────────────────────────────
+    def _eff(placed: list) -> float:
+        """In-game effective power of a placement (adjusted + external offset)."""
+        r, b, _ = total_power(placed, set_groups)
+        sp, sr = (set_group_bonus([m.name.lower() for m in placed], set_groups)
+                  if set_groups else (0.0, 0.0))
+        return r * (1.0 + (b + sp + set_bonus) / 100.0) + sr + external_offset
+
+    def _place(placed: list, inv: dict, verbose: bool = False):
+        return _run_optimizer_virtual(
+            placed, deepcopy(inv), rooms, miners_db, set_groups, locked_set,
+            set_bonus_pct=set_bonus, power_cap_adj=power_cap_adj, verbose=verbose,
+        )
+
+    # ── Step 1: plan WITHOUT merges (free) ───────────────────────────────────
+    print("\n=== Merge Phase 1: placement without merges (free) ===")
+    plan_cache: dict[int, tuple] = {0: _place(placed_real, inv_pool)}   # k merges -> placement result
+    free_eff = _eff(plan_cache[0][1])
+    print(f"  Free plan reaches {fmt_ph(free_eff)}")
+
+    if power_floor is not None:
+        goal: float | None = power_floor
+    elif power_cap is not None:
+        goal = power_cap * (1.0 - _CAP_TOLERANCE)
+    else:
+        goal = None   # no target given — merge as much as the budget allows
+
+    need_merges = goal is None or free_eff < goal
+    if goal is not None:
+        print(f"  Target {fmt_ph(goal)} — "
+              + ("not reached, merges needed." if need_merges else "reached, no merges needed."))
+
+    chosen_k = 0
+    merge_steps: list = []
+    merged_positions: dict = {}
+    owned_parts: dict = {}
+    virtual_placed, virtual_inv = placed_real, inv_pool
+
+    if need_merges:
+        # ── Step 2: parts + candidates + costs ───────────────────────────────
+        print("\n=== Merge Phase 2: parsing parts inventory ===")
+        parts = parse_parts_html(html_dir)
+        if parts is None:
+            print("  [!] No parts.html found in html_page/")
+            print("  [!] To enable merge planning, save rollercoin.com/storage as 'parts.html' in html_page/")
+            print("  Continuing without merges.")
+        else:
+            owned_parts = parts
+            print("  Owned parts:")
+            for (ptype, level), qty in sorted(owned_parts.items()):
+                print(f"    {ptype.capitalize()} L{level} ({RARITIES[level - 1]}): {qty:,}")
+
+            merge_pool = build_merge_pool(rooms, inv_pool)
+            print(f"\n  {len(merge_pool)} unique (miner, rarity) pair(s) with 2+ copies")
+            if not merge_pool:
+                print("  No merge candidates found.")
+            else:
+                print("\n=== Merge Phase 3: fetching merge costs ===")
+                merge_costs = load_merge_costs(list({k[0] for k in merge_pool}), miners_db)
+
+                print("\n=== Merge Phase 4: efficiency threshold ===")
+                threshold = determine_efficiency_threshold(merge_pool, merge_costs, miners_db)
+
+                def _select(k: int | None):
+                    return select_merges(
+                        merge_pool, merge_costs, owned_parts, rlt_budget,
+                        threshold, placed_real, inv_pool, miners_db, set_groups,
+                        max_steps=k,
+                    )
+
+                print("=== Merge Phase 5: selecting merges to reach the target ===")
+                all_steps = _select(None)[0]
+                n_all = len(all_steps)
+                print(f"  {n_all} merge(s) available within budget/parts/efficiency limits")
+                k = n_all
+                if n_all and goal is not None:
+                    # One full placement pass is slow, so don't bisect. Use each merge's
+                    # estimated gain to guess how many are needed, verify with a real
+                    # pass, and add more only if the result still falls short.
+                    def _extend(have: int, deficit: float) -> int:
+                        got = 0.0
+                        for j in range(have, n_all):
+                            got += all_steps[j]["net_power_gain_th"]
+                            if got >= deficit:
+                                return j + 1
+                        return n_all
+
+                    k = _extend(0, goal - free_eff)
+                    while True:
+                        if k not in plan_cache:
+                            _st, vp, vi, _pos = _select(k)
+                            plan_cache[k] = _place(vp, vi)
+                        e = _eff(plan_cache[k][1])
+                        print(f"    {k} merge(s) -> {fmt_ph(e)}")
+                        if e >= goal:
+                            break
+                        if k >= n_all:
+                            print("  Target not reached even with every available merge — using all of them.")
+                            break
+                        k = max(k + 1, _extend(k, goal - e))
+                if k:
+                    merge_steps, virtual_placed, virtual_inv, merged_positions = _select(k)
+                    if k not in plan_cache:
+                        plan_cache[k] = _place(virtual_placed, virtual_inv)
+                chosen_k = len(merge_steps)
+                print(f"  Using {chosen_k} merge(s)")
+
+    # ── Final placement run (verbose) ────────────────────────────────────────
+    original_virtual, final_placed, _, applied_steps = plan_cache[chosen_k]
+
+    _final_eff = _eff(final_placed)
+    if power_floor is not None and _final_eff < power_floor:
+        print(f"\n  No plan reaches the minimum of {fmt_ph(power_floor)}.")
+        print(f"  Best achievable: {fmt_ph(_final_eff)}")
+        return {"aborted": True}
 
     # Compute physical swaps
     raw_swaps = compute_swaps(original_virtual, final_placed, set_groups, applied_steps)

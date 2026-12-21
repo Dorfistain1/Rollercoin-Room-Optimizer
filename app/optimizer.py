@@ -203,6 +203,27 @@ def _prompt_set_bonus(raw_power: float, computed_bonus: float, current_offset_pc
     return new_offset
 
 
+PH = 1000.0  # 1 Ph/s = 1000 Th/s. Internals stay in Th/s; users only type/see Ph/s at prompts.
+
+
+def fmt_ph(th: float) -> str:
+    """Format a Th/s value as Ph/s for prompts."""
+    return f"{th / PH:,.3f} Ph/s"
+
+
+def prompt_ph(label: str) -> float | None:
+    """Ask for a power value in Ph/s. Returns Th/s, or None if blank/invalid."""
+    raw = input(f"  {label} (Ph/s) > ").strip().replace(",", ".").replace(" ", "")
+    raw = raw.lower().removesuffix("ph/s").removesuffix("ph").rstrip("p")
+    if not raw:
+        return None
+    try:
+        return float(raw) * PH
+    except ValueError:
+        print(f"  [!] Invalid number — {label} ignored.")
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Miner stats helpers
 # ---------------------------------------------------------------------------
@@ -1086,19 +1107,16 @@ def main(dry_run: bool = False, use_max: bool = False, use_min: bool = False,
     external_offset: float = 0.0
     if use_max or add_delta is not None:
         _reason = "--max" if use_max else "--add"
-        print(f"  Since {_reason} was requested, enter the CURRENT effective power shown in-game (Th/s).")
+        print(f"  Since {_reason} was requested, enter the CURRENT effective power shown in-game (Ph/s).")
         print("  This may include temporary/extra sources (rack power, games).")
-        raw_reported = input("  Reported effective > ").strip().replace(",", ".").replace(" ", "").rstrip("Tt")
-        if raw_reported:
-            try:
-                reported_eff = float(raw_reported)
-                external_offset = reported_eff - adj0
-                if abs(external_offset) > 0.01:
-                    print(f"  Note: reported effective differs from calculated adjusted effective by {external_offset:+,.1f} Th/s.")
-                    print("  The optimizer will treat this difference as a fixed external offset when aiming for --max;")
-                    print("  swaps will still be evaluated using the calculated internal effective power.")
-            except ValueError:
-                print("  [!] Invalid number — ignoring reported effective.")
+        print(f"  (Calculated: {fmt_ph(adj0)})")
+        reported_eff = prompt_ph("Reported effective")
+        if reported_eff is not None:
+            external_offset = reported_eff - adj0
+            if abs(external_offset) > 0.01:
+                print(f"  Note: reported effective differs from calculated adjusted effective by {external_offset / PH:+,.3f} Ph/s.")
+                print("  The optimizer will treat this difference as a fixed external offset when aiming for --max;")
+                print("  swaps will still be evaluated using the calculated internal effective power.")
 
     print(f"Inventory      : {sum(e['count'] for e in inv_pool.values())} miners "
           f"({len(inv_pool)} unique)\n")
@@ -1108,29 +1126,19 @@ def main(dry_run: bool = False, use_max: bool = False, use_min: bool = False,
     power_floor: float | None = None
 
     if use_min:
-        print("  Enter the MINIMUM power you need to reach (Th/s, same unit as above).")
+        print("  Enter the MINIMUM power you need to reach (Ph/s).")
         print("  If no configuration can achieve this, no output will be shown.")
-        raw_min = input("  Min > ").strip().replace(",", ".").replace(" ", "").rstrip("Tt")
-        if raw_min:
-            try:
-                power_floor = float(raw_min)
-            except ValueError:
-                print("  [!] Invalid number — --min constraint ignored.")
+        power_floor = prompt_ph("Min")
 
     if add_delta is not None:
         _base = reported_eff if reported_eff is not None else adj0
         power_cap = _base + add_delta
-        print(f"  --add {add_delta:,.1f} Th/s requested — target capped at "
-              f"{power_cap:,.1f} Th/s (current {_base:,.1f} + {add_delta:,.1f}).")
+        print(f"  --add {fmt_ph(add_delta)} requested — target capped at "
+              f"{fmt_ph(power_cap)} (current {fmt_ph(_base)} + {fmt_ph(add_delta)}).")
     elif use_max:
-        print("  Enter the MAXIMUM power you want to achieve (Th/s, same unit as above).")
+        print("  Enter the MAXIMUM power you want to achieve (Ph/s).")
         print("  The optimizer will get as close as possible without going over.")
-        raw_max = input("  Max > ").strip().replace(",", ".").replace(" ", "").rstrip("Tt")
-        if raw_max:
-            try:
-                power_cap = float(raw_max)
-            except ValueError:
-                print("  [!] Invalid number — --max constraint ignored.")
+        power_cap = prompt_ph("Max")
 
     # Compute the optimizer's internal cap target. If the user supplied a
     # reported effective power earlier, treat the difference between that and
@@ -1288,8 +1296,8 @@ if __name__ == "__main__":
     if "--add" in sys.argv:
         _idx = sys.argv.index("--add")
         try:
-            _add_delta = float(sys.argv[_idx + 1])
+            _add_delta = float(sys.argv[_idx + 1].replace(",", ".")) * PH
         except (IndexError, ValueError):
-            print("  [!] --add requires a numeric Th/s value — ignoring.")
+            print("  [!] --add requires a numeric Ph/s value — ignoring.")
     main(dry_run=dry, use_max="--max" in sys.argv, use_min="--min" in sys.argv,
          add_delta=_add_delta)

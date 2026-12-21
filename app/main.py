@@ -338,8 +338,8 @@ def main() -> None:
     parser.add_argument("--min", dest="use_min", action="store_true",
                         help="Only show output if the target minimum power can be reached.")
     parser.add_argument("--add", dest="add_delta", type=float, default=None,
-                        metavar="TH",
-                        help="Add up to this much power (Th/s) via swaps. The optimizer "
+                        metavar="PH",
+                        help="Add up to this much power (Ph/s) via swaps. The optimizer "
                              "figures out your current power itself and targets "
                              "current + this amount, never going over — no manual math "
                              "needed like with --max.")
@@ -349,6 +349,8 @@ def main() -> None:
                              "(parts/efficiency/gain limits still apply). "
                              "Requires parts.html in html_page/.")
     args, _ = parser.parse_known_args()
+    if args.add_delta is not None:
+        args.add_delta *= 1000.0   # CLI takes Ph/s; internals are Th/s
 
     if args.use_max and args.add_delta is not None:
         parser.error("--max and --add are mutually exclusive — pick one.")
@@ -581,6 +583,7 @@ def main() -> None:
         print(f"\n=== Phase 11: merge planning ({_budget_label}) ===")
         import merge_planner as _mp
         import optimizer as _opt_m
+        (OUT_DIR / "optimizer_swaps.json").unlink(missing_ok=True)  # no stale plan if merge aborts
         _rooms    = _opt_m.load_all_rooms()
         _inv_list = _opt_m.load_inventory()
         _mdb      = _opt_m.load_miners_data()
@@ -594,6 +597,9 @@ def main() -> None:
             rlt_budget=args.merge_budget,
             set_groups=_sgroups,
             locked_set=_locked,
+            use_max=args.use_max,
+            use_min=args.use_min,
+            add_delta=args.add_delta,
         )
         if _merge_result is None:
             # Parts file missing or no candidates — fall back to normal optimizer
@@ -615,7 +621,7 @@ def main() -> None:
         print("\n=== Phase 12: skipped (no swaps to visualise) ===")
 
     # ── Merge summary (printed after vis so it's the last thing the user sees) ──
-    if args.merge_budget is not None and _merge_result is not None:
+    if args.merge_budget is not None and _merge_result is not None and not _merge_result.get("aborted"):
         _ms  = _merge_result.get("merge_steps", [])
         _sw  = _merge_result.get("optimizer_swaps", [])
         _cur = _merge_result.get("current_power_adj", 0.0)

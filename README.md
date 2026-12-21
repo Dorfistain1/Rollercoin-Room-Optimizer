@@ -105,10 +105,10 @@ python app/main.py
 
 | Flag | Purpose |
 |---|---|
-| `--max` | After entering your current in-game bonus, you are also asked for a **maximum power target** (Th/s). The optimizer will only apply swaps that keep your total adjusted power at or below that value — useful for staying at the top of a league tier rather than overshooting into the next one. |
-| `--add <TH>` | Add **up to** this much power (Th/s) via swaps, never more. Same idea as `--max`, but you give a *delta* instead of an absolute target — the optimizer reads your current power itself and caps the target at `current + <TH>`, so you don't have to do that addition by hand. Mutually exclusive with `--max`. |
-| `--min` | You are asked for a **minimum power target** (Th/s). If even the fully-optimised configuration cannot reach that value, no swap output is shown and you get a "not reachable" message instead. |
-| `--merge <RLT>` | Enable **merge planning** with the given RLT budget. Finds the best miner merges you can afford, then runs the optimizer on the resulting post-merge state. Requires `parts.html` in `html_page/` (see [Merge planning](#merge-planning) below). |
+| `--max` | After entering your current in-game bonus, you are also asked for a **maximum power target** (Ph/s). The optimizer will only apply swaps that keep your total adjusted power at or below that value — useful for staying at the top of a league tier rather than overshooting into the next one. |
+| `--add <PH>` | Add **up to** this much power (Ph/s) via swaps, never more. Same idea as `--max`, but you give a *delta* instead of an absolute target — the optimizer reads your current power itself and caps the target at `current + <PH>`, so you don't have to do that addition by hand. Mutually exclusive with `--max`. |
+| `--min` | You are asked for a **minimum power target** (Ph/s). If even the fully-optimised configuration cannot reach that value, no swap output is shown and you get a "not reachable" message instead. |
+| `--merge <RLT>` | Enable **merge planning** with the given RLT budget. Plans placement **without merges first** (free). Merges are only considered when a `--min`/`--max`/`--add` target is not reached that way, and then only the fewest merges that reach it are used. With no target given, every merge within budget is used. Requires `parts.html` in `html_page/` (see [Merge planning](#merge-planning) below). |
 | `--merge -1` | Same as above, but **ignores RLT cost** entirely — merges are only limited by owned parts, the efficiency threshold, and gain > 0. |
 
 `--max`/`--add` and `--min` can be used together to define a target range. The optimizer will maximise power up to the `--max`/`--add` cap and then verify the result is at or above `--min`. If `--min` is above that cap the pipeline rejects the range and exits early.
@@ -117,21 +117,21 @@ python app/main.py
 
 ```bash
 python app/main.py --max
-# Prompts: "Max > 850000"  (e.g., league top is 850 000 Th/s)
+# Prompts: "Max (Ph/s) > 850"  (e.g., league top is 850 Ph/s)
 ```
 
 **Example — add a fixed amount of power without doing the math:**
 
 ```bash
-python app/main.py --add 100000
-# Reads current power itself, caps swaps at current + 100 000 Th/s — never over
+python app/main.py --add 100
+# Reads current power itself, caps swaps at current + 100 Ph/s — never over
 ```
 
 **Example — check if a league tier is reachable:**
 
 ```bash
 python app/main.py --min
-# Prompts: "Min > 500000"  (e.g., need 500 000 Th/s to enter a league)
+# Prompts: "Min (Ph/s) > 500"  (e.g., need 500 Ph/s to enter a league)
 ```
 
 **Example — target a specific range:**
@@ -141,7 +141,7 @@ python app/main.py --min --max
 # Prompts: "Min > 700000"  then  "Max > 850000"
 ```
 
-> The power values you enter must use the **same unit** shown by the optimizer (the `Th/s` column printed before the swap plan). This is the *adjusted* effective power that already includes your manual set-bonus offset.
+> All power prompts and `--add` take **Ph/s** (1 Ph/s = 1000 Th/s); the optimizer's printed output stays in Th/s. The values refer to the *adjusted* effective power that already includes your manual set-bonus offset.
 
 The pipeline runs automatically:
 
@@ -217,7 +217,7 @@ Merging two identical miners (same name + rarity) in-game produces one miner of 
 
 ```bash
 python app/main.py --merge 15.0
-# Prompts: efficiency threshold  (Th/s gained per RLT spent)
+# Prompts: efficiency threshold  (Ph/s gained per RLT spent)
 #          then set-bonus offset (same as normal run)
 ```
 

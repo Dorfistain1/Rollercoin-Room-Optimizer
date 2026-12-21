@@ -58,11 +58,12 @@ MAX_RECONCILE_ROUNDS = 6  # safety cap for the "shared target keeps pushing a co
 
 
 def _prompt_power() -> float:
-    print("Enter your CURRENT power (Th/s, same 'adjusted effective power' the optimizer prints).")
+    print("Enter your CURRENT power in Ph/s (the 'adjusted effective power' the optimizer prints, divided by 1000).")
     while True:
-        raw = input("  Power > ").strip().replace(",", ".").replace(" ", "").rstrip("Tt")
+        raw = input("  Power (Ph/s) > ").strip().replace(",", ".").replace(" ", "").lower()
+        raw = raw.removesuffix("ph/s").removesuffix("ph").rstrip("p")
         try:
-            val = float(raw)
+            val = float(raw) * 1000.0   # Ph/s -> Th/s (internal unit)
             if val > 0:
                 return val
         except ValueError:
