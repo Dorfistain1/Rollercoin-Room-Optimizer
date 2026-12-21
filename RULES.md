@@ -120,3 +120,17 @@ manual offset (`data/set_bonus.json`, `set_bonus_pct`) and added into
 
 Implementation: `load_set_bonus()` / `save_set_bonus()` /
 `_prompt_set_bonus()` in `app/optimizer.py`.
+
+## Output rules
+
+**FINAL TOTALS is always the last thing printed.** Whatever flags were used
+(none, `--max`, `--min`, `--add`, `--merge`, or any mix), and even when the run
+aborts or finds nothing, `app/main.py` prints the `FINAL TOTALS` block as the
+very last output of the program, after the swap visualisation and the HTML
+cleanup. The user must never have to scroll up to find it. If the run was
+aborted or a target was not reachable, a `NOTE:` line inside the block says why.
+
+Each optimizer path (`optimizer.main`, `merge_planner.run_merge_planning`)
+therefore returns a dict with `current_power_adj`, `optimizer_swaps` and a
+`note`; new code paths must do the same rather than a bare `return`.
+

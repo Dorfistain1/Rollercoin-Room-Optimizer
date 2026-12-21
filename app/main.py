@@ -578,6 +578,8 @@ def main() -> None:
     _ss.main()
 
     # ── Phase 11: run optimizer (or merge planner) ───────────────────────
+    _opt_result = None   # filled by whichever optimizer path runs; feeds the final totals
+    _merge_result = None
     if args.merge_budget is not None:
         _budget_label = "RLT cost ignored" if args.merge_budget < 0 else f"budget: {args.merge_budget:.3f} RLT"
         print(f"\n=== Phase 11: merge planning ({_budget_label}) ===")
@@ -605,11 +607,11 @@ def main() -> None:
             # Parts file missing or no candidates — fall back to normal optimizer
             print("\n=== Phase 11 fallback: running normal optimizer ===")
             import optimizer as _opt
-            _opt.main(use_max=args.use_max, use_min=args.use_min, add_delta=args.add_delta)
+            _opt_result = _opt.main(use_max=args.use_max, use_min=args.use_min, add_delta=args.add_delta)
     else:
         print("\n=== Phase 11: running optimizer ===")
         import optimizer as _opt
-        _opt.main(use_max=args.use_max, use_min=args.use_min, add_delta=args.add_delta)
+        _opt_result = _opt.main(use_max=args.use_max, use_min=args.use_min, add_delta=args.add_delta)
 
     # ── Phase 12: visualise swaps ───────────────────────────────────────
     _swaps_path = OUT_DIR / "optimizer_swaps.json"
@@ -620,27 +622,40 @@ def main() -> None:
     else:
         print("\n=== Phase 12: skipped (no swaps to visualise) ===")
 
-    # ── Merge summary (printed after vis so it's the last thing the user sees) ──
-    if args.merge_budget is not None and _merge_result is not None and not _merge_result.get("aborted"):
-        _ms  = _merge_result.get("merge_steps", [])
-        _sw  = _merge_result.get("optimizer_swaps", [])
-        _cur = _merge_result.get("current_power_adj", 0.0)
-        _rlt = _merge_result.get("rlt_used", 0.0)
+    # ── Phase 13: cleanup ─────────────────────────────────────────────────
+    print()
+    cleanup_html_dir(HTML_DIR)
+
+    # ── FINAL TOTALS — ALWAYS the very last output, whatever flags were used ──
+    # (RULES.md "Output rules": the user must never have to scroll up for this.)
+    if _merge_result is not None:
+        _res = _merge_result
+    else:
+        _res = _opt_result
+    if _res is not None:
+        _ms  = _res.get("merge_steps", [])
+        _sw  = _res.get("optimizer_swaps", [])
+        _cur = _res.get("current_power_adj", 0.0)
         _mg  = sum(s["net_power_gain_th"] for s in _ms)
         _sg  = sum(s["delta_eff"] for s in _sw)
+        _fin = _res.get("final_power_adj")
+        if _fin is None:
+            _fin = _cur + _mg + _sg
+        else:
+            # Per-swap deltas exclude the manual set-bonus offset; the adjusted final
+            # power includes it. Derive swap gain from it so the lines add up.
+            _sg = _fin - _cur - _mg
         print(f"\n{'=' * 60}")
         print(f"  FINAL TOTALS")
         print(f"  Current power              : {_cur:>12,.1f} Th/s")
         print(f"  Net merge gain (estimated) : +{_mg:>11,.1f} Th/s")
         print(f"  Net swap gain              : +{_sg:>11,.1f} Th/s")
         print(f"  {'─' * 42}")
-        print(f"  Estimated final power      : {_cur + _mg + _sg:>12,.1f} Th/s")
-        print(f"  RLT spent on merges        : {_rlt:>12,.3f} RLT")
+        print(f"  Estimated final power      : {_fin:>12,.1f} Th/s")
+        print(f"  RLT spent on merges        : {_res.get('rlt_used', 0.0):>12,.3f} RLT")
+        if _res.get("note"):
+            print(f"  NOTE: {_res['note']}")
         print(f"{'=' * 60}")
-
-    # ── Phase 13: cleanup ─────────────────────────────────────────────────
-    print()
-    cleanup_html_dir(HTML_DIR)
 
 
 if __name__ == "__main__":

@@ -1029,12 +1029,14 @@ def run_merge_planning(
     power_cap_adj = None if power_cap is None else power_cap - external_offset
     if power_floor is not None and power_cap is not None and power_floor > power_cap:
         print(f"\n  [!] --min ({fmt_ph(power_floor)}) is greater than the cap ({fmt_ph(power_cap)}) — aborting.")
-        return {"aborted": True}
+        return {"aborted": True, "current_power_adj": current_power_adj,
+                "note": "ABORTED: --min is greater than the cap."}
     if power_cap_adj is not None:
         print(f"  Optimizer cap target: {fmt_ph(power_cap_adj)}")
         if current_power_adj > power_cap_adj:
             print("  [!] Current power already exceeds the cap — nothing to do within it.")
-            return {"aborted": True}
+            return {"aborted": True, "current_power_adj": current_power_adj,
+                    "note": "No plan: current power already exceeds the cap."}
 
     # ── Helpers ───────────────────────────────────────────────────────────────
     def _eff(placed: list) -> float:
@@ -1150,7 +1152,9 @@ def run_merge_planning(
     if power_floor is not None and _final_eff < power_floor:
         print(f"\n  No plan reaches the minimum of {fmt_ph(power_floor)}.")
         print(f"  Best achievable: {fmt_ph(_final_eff)}")
-        return {"aborted": True}
+        return {"aborted": True, "current_power_adj": current_power_adj,
+                "note": f"Minimum of {fmt_ph(power_floor)} NOT reachable "
+                        f"(best achievable {fmt_ph(_final_eff)}) - no plan shown."}
 
     # Compute physical swaps
     raw_swaps = compute_swaps(original_virtual, final_placed, set_groups, applied_steps)
@@ -1195,6 +1199,8 @@ def run_merge_planning(
         "rlt_budget":        rlt_budget,
         "rlt_used":          round(sum(s["cost_rlt"] for s in merge_steps), 4),
         "current_power_adj": current_power_adj,
+        # adjusted power of the planned end state (merges + swaps), same basis as current_power_adj
+        "final_power_adj":   round(_final_eff - external_offset, 1),
         "merge_steps":       merge_steps,
         "optimizer_swaps":   clean_swaps,
     }

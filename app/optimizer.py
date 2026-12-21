@@ -1358,7 +1358,8 @@ def main(dry_run: bool = False, use_max: bool = False, use_min: bool = False,
     if power_floor is not None and power_cap is not None:
         if power_floor > power_cap:
             print(f"\n  [!] --min ({power_floor:,.1f}) is greater than --max ({power_cap:,.1f}) — aborting.")
-            return
+            return {"current_power_adj": adj0, "optimizer_swaps": [],
+                    "note": "ABORTED: --min is greater than --max."}
         if power_floor == power_cap:
             print(f"  [!] --min and --max are equal — the optimizer will target exactly {power_cap:,.1f} Th/s.")
 
@@ -1369,7 +1370,8 @@ def main(dry_run: bool = False, use_max: bool = False, use_min: bool = False,
         if power_floor is not None and adj0 >= power_floor:
             print(f"  Current configuration already satisfies the range "
                   f"[{power_floor:,.1f}, {power_cap:,.1f}] Th/s.")
-        return
+        return {"current_power_adj": adj0, "optimizer_swaps": [],
+                "note": "No swaps: current power already exceeds the --max cap."}
 
 
     placed = list(original_placed)
@@ -1431,7 +1433,10 @@ def main(dry_run: bool = False, use_max: bool = False, use_min: bool = False,
             print(f"\n  No configuration found that reaches the minimum power of "
                   f"{power_floor:,.1f} Th/s.")
             print(f"  Best achievable (current): {adj0:,.1f} Th/s")
-        return
+            return {"current_power_adj": adj0, "optimizer_swaps": [],
+                    "note": f"Minimum of {power_floor:,.1f} Th/s NOT reachable."}
+        return {"current_power_adj": adj0, "optimizer_swaps": [],
+                "note": "No swaps: room is already optimal."}
 
     raw1, bonus1, eff1 = total_power(placed, set_groups)
     gain = eff1 - eff0
@@ -1449,7 +1454,9 @@ def main(dry_run: bool = False, use_max: bool = False, use_min: bool = False,
         print(f"\n  No configuration found{cap_msg} that reaches the minimum power "
               f"of {power_floor:,.1f} Th/s.")
         print(f"  Best achievable: {adj1:,.1f} Th/s")
-        return
+        return {"current_power_adj": adj0, "optimizer_swaps": [],
+                "note": f"Minimum of {power_floor:,.1f} Th/s NOT reachable "
+                        f"(best achievable {adj1:,.1f} Th/s) - no plan shown."}
 
     gain_str     = f"+{gain:,.1f}"         if gain >= 0 else f"{gain:,.1f}"
     adj_gain_str = f"+{adj1 - adj0:,.1f}"  if adj1 >= adj0 else f"{adj1 - adj0:,.1f}"
@@ -1490,6 +1497,10 @@ def main(dry_run: bool = False, use_max: bool = False, use_min: bool = False,
         json.dumps(swaps, indent=2, ensure_ascii=False), encoding="utf-8"
     )
     print(f"\nSwap plan saved → {_swaps_path}")
+    # final_power_adj = the "Adj effective" printed above (includes the manual set-bonus
+    # offset); per-swap delta_eff values do NOT, so totals must use this instead of summing them.
+    return {"current_power_adj": adj0, "final_power_adj": adj1,
+            "optimizer_swaps": swaps, "note": ""}
 
 
 if __name__ == "__main__":
